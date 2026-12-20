@@ -291,6 +291,10 @@ def _handle_tool_call(name: str, args: Dict[str, Any]) -> str:
 
 def run_mcp_stdio() -> None:
     """Run newline-delimited JSON-RPC 2.0 MCP server over stdin/stdout."""
+    if hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     for raw_line in sys.stdin:
         line = raw_line.strip()
         if not line:

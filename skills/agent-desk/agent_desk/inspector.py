@@ -9,9 +9,11 @@ Supports:
 from __future__ import annotations
 
 from collections import Counter
+import ctypes
 import glob
 import json
 import os
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -26,9 +28,30 @@ _CLK_TCK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
 _PAGE_SIZE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
 
 
+def _no_window_kw() -> Dict[str, Any]:
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+    return {}
+
+
 def pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
+    if os.name == "nt":
+        try:
+            k32 = ctypes.windll.kernel32
+            handle = k32.OpenProcess(0x1000, False, int(pid))
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong(0)
+                if k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return code.value == 259  # STILL_ACTIVE
+                return True
+            finally:
+                k32.CloseHandle(handle)
+        except Exception:
+            return False
     try:
         os.kill(pid, 0)
         return True
@@ -624,6 +647,7 @@ def detect_git_dirty_and_conflicts(
                     capture_output=True,
                     text=True,
                     timeout=1.5,
+                    **_no_window_kw(),
                 )
                 if res.returncode == 0:
                     for idx, ln in enumerate(res.stdout.splitlines()):
@@ -928,11 +952,15 @@ def _discover_agy_families(cache_file: Path) -> Tuple[List[Dict[str, Any]], List
     slugs: List[str] = []
     labels: Dict[str, str] = {}
     try:
+        agy_bin = shutil.which("agy") or "agy"
         res = subprocess.run(
-            ["agy", "models"],
+            [agy_bin, "models"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=2.2,
+            **_no_window_kw(),
         )
         if res.returncode == 0:
             for ln in res.stdout.splitlines():

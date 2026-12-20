@@ -262,6 +262,12 @@ def extract_extra_dirs(workspace: str, ptrs: List[str], contract_ptr: str = "", 
     return extra[:8]
 
 
+def _no_window_kw() -> Dict[str, Any]:
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+    return {}
+
+
 def collect_script_summary(workspace: str, check_cmd: str = "", timeout_s: int = 60) -> Dict[str, str]:
     """Generate git diff --shortstat and optional test/check verdict via script (0 LLM tokens)."""
     ws = workspace if (workspace and os.path.isdir(workspace)) else os.getcwd()
@@ -272,6 +278,7 @@ def collect_script_summary(workspace: str, check_cmd: str = "", timeout_s: int =
             capture_output=True,
             text=True,
             timeout=3.0,
+            **_no_window_kw(),
         )
         if res.returncode == 0 and res.stdout.strip():
             diff_stat = res.stdout.strip()
@@ -281,6 +288,7 @@ def collect_script_summary(workspace: str, check_cmd: str = "", timeout_s: int =
                 capture_output=True,
                 text=True,
                 timeout=3.0,
+                **_no_window_kw(),
             )
             if st.returncode == 0 and st.stdout.strip():
                 cnt = len([ln for ln in st.stdout.splitlines() if ln.strip()])
@@ -300,6 +308,7 @@ def collect_script_summary(workspace: str, check_cmd: str = "", timeout_s: int =
                 capture_output=True,
                 text=True,
                 timeout=timeout_s,
+                **_no_window_kw(),
             )
             dt = round(time.time() - t0, 2)
             check_status = f"pass({dt}s)" if cres.returncode == 0 else f"fail:rc={cres.returncode}({dt}s)"
@@ -882,6 +891,31 @@ def prepare_worker_spec(
     return w_rec, spec_path
 
 
+def _popen_detach_kwargs(detached: bool = True) -> Dict[str, Any]:
+    if os.name == "nt":
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if detached:
+            flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        return {"creationflags": flags}
+    return {"start_new_session": True}
+
+
+def _resolve_exec_cmd(cmd: List[str]) -> List[str]:
+    if not cmd:
+        return cmd
+    out = list(cmd)
+    if os.name == "nt":
+        if out[0] == "bash":
+            git_bash = Path(r"C:\Program Files\Git\bin\bash.exe")
+            if git_bash.is_file():
+                out[0] = str(git_bash)
+                return out
+        resolved = shutil.which(out[0])
+        if resolved:
+            out[0] = resolved
+    return out
+
+
 def launch_detached_supervisor(spec_path: Path, home_dir: Path, peer_id: str) -> int:
     """Spawn `python3 -m agent_desk.runner --worker-spec <spec_path>` in a clean detached session."""
     pkg_root = str(Path(__file__).resolve().parent.parent)
@@ -893,7 +927,7 @@ def launch_detached_supervisor(spec_path: Path, home_dir: Path, peer_id: str) ->
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         env=env,
-        start_new_session=True,
+        **_popen_detach_kwargs(detached=True),
     )
     pid = proc.pid
     proc.returncode = 0  # Intentionally detached supervisor
@@ -952,17 +986,20 @@ def execute_worker_spec(spec_path: Path) -> int:
     artifact_path = Path(spec["artifact_path"])
 
     env = build_clean_worker_env(str(store.home_dir), peer_id)
+    exec_cmd = _resolve_exec_cmd(cmd)
     try:
         with open(log_path, "w", encoding="utf-8") as lf:
             proc = subprocess.Popen(
-                cmd,
+                exec_cmd,
                 cwd=ws if os.path.isdir(ws) else None,
                 stdin=subprocess.DEVNULL,
                 stdout=lf,
                 stderr=subprocess.STDOUT,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 env=env,
-                start_new_session=True,
+                **_popen_detach_kwargs(detached=False),
             )
             store.upsert_worker(
                 worker_id=worker_id,

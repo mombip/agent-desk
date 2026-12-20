@@ -2,7 +2,14 @@
 
 from __future__ import annotations
 
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None  # type: ignore[assignment]
 import http.client
 import json
 import os
@@ -180,13 +187,22 @@ def ensure_service(home_dir: Optional[Path] = None, preferred_port: Optional[int
                     env["AGENT_DESK_HOME"] = str(hdir)
                     env["PYTHONPATH"] = pkg_root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
                     with open(log_file, "a", encoding="utf-8") as lf:
+                        popen_kw: Dict[str, Any] = {
+                            "cwd": pkg_root,
+                            "stdout": lf,
+                            "stderr": subprocess.STDOUT,
+                            "env": env,
+                        }
+                        if os.name == "nt":
+                            popen_kw["creationflags"] = (
+                                getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                            )
+                        else:
+                            popen_kw["start_new_session"] = True
                         proc = subprocess.Popen(
                             [sys.executable, "-m", "agent_desk.server", "--port", port_arg],
-                            cwd=pkg_root,
-                            stdout=lf,
-                            stderr=subprocess.STDOUT,
-                            env=env,
-                            start_new_session=True,
+                            **popen_kw,
                         )
                         proc.returncode = 0  # Intentionally detached daemon; suppress Popen.__del__ warning
 
@@ -760,11 +776,19 @@ def run_daemon(home_dir: Optional[Path] = None, preferred_port: int = DEFAULT_BA
     hdir = home_dir or get_home_dir()
     flock_path = hdir / "daemon.flock"
     flock_fd = os.open(str(flock_path), os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        fcntl.flock(flock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        # Another daemon instance already holds the live flock
-        return
+    if fcntl is not None:
+        try:
+            fcntl.flock(flock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            # Another daemon instance already holds the live flock
+            return
+    elif msvcrt is not None:
+        try:
+            os.write(flock_fd, b"1")
+            os.lseek(flock_fd, 0, os.SEEK_SET)
+            msvcrt.locking(flock_fd, msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return
 
     store = DeskStore(hdir)
     ui_secret = _get_or_create_ui_secret(hdir)
