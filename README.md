@@ -19,7 +19,7 @@ Lightweight, zero-dependency multi-agent session coordinator, cross-model review
   - Monotonic `fence` numbers on file/glob leases, `PreToolUse` write-conflict blocking, and live `git status` overlap detection.
 - **Human-Only Decision Gate (`needs_user`)**:
   - Fail-closed timeout + `0600 ~/.agent-desk/ui.secret` verification so agents cannot self-approve human gates.
-- **Obsidian / JetBrains Darcula-Darker Monitor UI (`Workbench`, `Flowchart`, `Sequence`, `Split`)**:
+- **Obsidian / JetBrains Darcula-Darker style inspired Monitor UI (`Workbench`, `Flowchart`, `Sequence`, `Split`)**:
   - Persistent multi-level `Agent Relations` initiator tree with folding, resizable panes, and docked bottom inspector (`Final Response & Transcript`, `Commands & Tools`, `Background & Stream Log`, `Resources & Files`, `Communications`, `Pointer / Artifact`).
   - **Interactive Flowchart**: Unlimited 2D canvas panning & cursor-centered `Ctrl+Scroll` zoom, free node/group dragging & corner resizing, detachable initiator lanes, `Aggregate lines` bundling with full communication drill-down, and top **Timeline** axis with event marks and live-following `From` / `To` sliders.
   - **Group Sequence Diagram**: Initiators sorted on the left by first message time, interactive lifeline drag reordering, and activation bars.
