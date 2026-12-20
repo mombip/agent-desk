@@ -1,0 +1,25 @@
+# Byte-compiled / cache
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local runtime state & secrets (never commit)
+.agent-desk/
+*.db
+*.db-wal
+*.db-shm
+*.secret
+ui.secret
+daemon.log
+service.json
+startup.lockdir/
+daemon.flock
+
+# OS / Editor
+.DS_Store
+*~
+.idea/
+.vscode/

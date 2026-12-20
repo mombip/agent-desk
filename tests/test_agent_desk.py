@@ -1,0 +1,1001 @@
+"""Comprehensive end-to-end test suite for Agent Desk."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import http.client
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import urllib.request
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SKILL_DIR = REPO_ROOT / "skills" / "agent-desk"
+DESK_PY = SKILL_DIR / "desk.py"
+if str(SKILL_DIR) not in sys.path:
+    sys.path.insert(0, str(SKILL_DIR))
+
+from agent_desk.inspector import (
+    auto_adopt_connected_peers,
+    build_initiator_groups,
+    parse_antigravity_transcript,
+    read_pointer_preview,
+)  # noqa: E402
+from agent_desk.protocol import ProtocolError, pack_message  # noqa: E402
+from agent_desk.runner import (
+    _extract_verdict_and_text,
+    build_worker_command,
+    extract_extra_dirs,
+    list_reusable_workers,
+    prepare_worker_spec,
+)  # noqa: E402
+from agent_desk.server import ensure_service, read_service_info  # noqa: E402
+from agent_desk.store import DeskStore  # noqa: E402
+from agent_desk.ui_html import render_dashboard_html  # noqa: E402
+
+
+class AgentDeskTestSuite(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="agent_desk_test_")
+        self.home = Path(self.tmp.name)
+        self.env = os.environ.copy()
+        self.env["AGENT_DESK_HOME"] = str(self.home)
+        self.env["AGENT_DESK_PORT"] = "18840"
+
+    def tearDown(self) -> None:
+        info = read_service_info(self.home)
+        if info and info.get("pid"):
+            try:
+                os.kill(int(info["pid"]), signal.SIGTERM)
+                time.sleep(0.15)
+            except OSError:
+                pass
+        self.tmp.cleanup()
+
+    def test_01_compact_protocol_and_auto_spill(self) -> None:
+        art_dir = self.home / "artifacts"
+        # 1. Empty acks must be rejected
+        with self.assertRaises(ProtocolError):
+            pack_message(kind="HANDOFF", summary="Ok, thanks!", artifacts_dir=art_dir)
+
+        # 2. Pleasantries stripped & <=40 token target met
+        pm = pack_message(
+            kind="VERDICT",
+            task_id="T-001",
+            ptr="src/lock.py#L12-44",
+            check_badge="pass",
+            summary="Hello @claude! Sure, I found a stale PID race when owner.json is partially written.",
+            artifacts_dir=art_dir,
+        )
+        self.assertLessEqual(pm.wire_chars, 300)
+        self.assertLessEqual(pm.tokens, 45)
+        self.assertNotIn("Hello", pm.summary)
+        self.assertIn("KIND:VERDICT | TASK:T-001", pm.wire_text)
+
+        # 3. Over-budget prose/code auto-spills to artifact pointer
+        huge_body = "Detailed analysis:\n```python\n" + ("x = 1\n" * 120) + "```\nEnd."
+        spilled = pack_message(
+            kind="VERDICT",
+            task_id="T-002",
+            summary=huge_body,
+            artifacts_dir=art_dir,
+            sender="agy-rev",
+        )
+        self.assertIsNotNone(spilled.spilled_path)
+        self.assertTrue(Path(spilled.spilled_path).exists())
+        self.assertLessEqual(spilled.wire_chars, 300)
+        self.assertGreater(spilled.saved_tokens, 100)
+
+    def test_02_write_time_lease_fencing_and_handoff(self) -> None:
+        store = DeskStore(self.home)
+        ws = str(REPO_ROOT)
+
+        ok1, l1 = store.acquire_lease(
+            path_pattern="src/core/*.py", workspace=ws, owner_peer="claude-a", task_id="T-010"
+        )
+        self.assertTrue(ok1)
+        self.assertEqual(l1["fence"], 1)
+
+        # Conflicting exclusive claim on overlapping path denied
+        ok2, conflict = store.acquire_lease(
+            path_pattern="src/core/engine.py", workspace=ws, owner_peer="agy-b", task_id="T-011"
+        )
+        self.assertFalse(ok2)
+        self.assertEqual(conflict["owner_peer"], "claude-a")
+
+        # Write-time check blocks agy-b, allows claude-a
+        self.assertIsNotNone(store.check_write_conflict("src/core/engine.py", ws, "agy-b"))
+        self.assertIsNone(store.check_write_conflict("src/core/engine.py", ws, "claude-a"))
+
+        # Atomic 1-step handoff transfers lease to agy-b
+        store.handoff_task(
+            task_id="T-010",
+            from_peer="claude-a",
+            to_peer="agy-b",
+            ptr="src/core/engine.py#L1-50",
+            summary="Core refactored; handed over for edge-case tests",
+        )
+        self.assertIsNone(store.check_write_conflict("src/core/engine.py", ws, "agy-b"))
+        self.assertIsNotNone(store.check_write_conflict("src/core/engine.py", ws, "claude-a"))
+
+    def test_03_concurrent_autostart_dir_lock_and_api(self) -> None:
+        # 5 concurrent callers try to auto-start the service simultaneously
+        def _boot(_idx: int) -> str:
+            info = ensure_service(self.home, preferred_port=18845)
+            return f"{info['pid']}:{info['port']}"
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+            results = list(pool.map(_boot, range(5)))
+
+        self.assertEqual(len(set(results)), 1, f"Expected single daemon instance, got {results}")
+        info = read_service_info(self.home)
+        self.assertIsNotNone(info)
+        url = info["url"]
+
+        # Verify Darcula-Darker UI renders with SessionPreviewModal
+        hc = http.client.HTTPConnection("127.0.0.1", int(info["port"]), timeout=3.0)
+        hc.request("GET", "/")
+        html = hc.getresponse().read().decode("utf-8")
+        hc.close()
+        self.assertIn("AGENT DESK", html)
+        self.assertIn("--bg-canvas: #111214", html)
+        self.assertIn("openSessionModal", html)
+
+        # Verify Human Gate blocks agent self-approval without ui.secret
+        r_gate = subprocess.run(
+            [sys.executable, str(DESK_PY), "--home", str(self.home), "--json", "gate", "--as", "cl-1", "--question", "Drop v1 table?"],
+            capture_output=True,
+            text=True,
+            env=self.env,
+            check=True,
+        )
+        gid = json.loads(r_gate.stdout)["gate"]["gate_id"]
+
+        # Attempt self-resolve without --human must fail
+        bad_res = subprocess.run(
+            [sys.executable, str(DESK_PY), "--home", str(self.home), "gate-resolve", "--id", str(gid), "--decision", "Approve"],
+            capture_output=True,
+            text=True,
+            env=self.env,
+        )
+        self.assertNotEqual(bad_res.returncode, 0)
+        self.assertIn("ERR_HUMAN_ONLY", bad_res.stderr)
+
+        # Operator resolve with --human succeeds and delivers ANSWER to cl-1 inbox
+        ok_res = subprocess.run(
+            [sys.executable, str(DESK_PY), "--home", str(self.home), "gate-resolve", "--id", str(gid), "--decision", "Keep dual-write", "--human"],
+            capture_output=True,
+            text=True,
+            env=self.env,
+            check=True,
+        )
+        self.assertIn("GATE_RESOLVED", ok_res.stdout)
+
+        inb = subprocess.run(
+            [sys.executable, str(DESK_PY), "--home", str(self.home), "inbox", "--as", "cl-1"],
+            capture_output=True,
+            text=True,
+            env=self.env,
+            check=True,
+        )
+        self.assertIn("Keep dual-write", inb.stdout)
+
+    def test_04_zero_token_hooks_and_pretool_guard(self) -> None:
+        store = DeskStore(self.home)
+        store.acquire_lease(path_pattern="locked.py", workspace=str(self.home), owner_peer="peer-alpha", task_id="T-1")
+
+        # 1. Empty inbox hook-check emits `{}` (0 tokens) and exits 0
+        empty_payload = json.dumps({"conversationId": "bbbb2222-0000", "hookEventName": "PreInvocation", "invocationNum": 0})
+        hk = subprocess.run(
+            [sys.executable, str(DESK_PY), "--home", str(self.home), "hook-check"],
+            input=empty_payload,
+            capture_output=True,
+            text=True,
+            env=self.env,
+        )
+        self.assertEqual(hk.returncode, 0)
+        self.assertEqual(hk.stdout.strip(), "{}")
+
+        # 2. Send compact message -> next hook-check injects `[AGENT-DESK INBOX ...]` once, then returns `{}` again
+        store.send_message(from_peer="peer-alpha", to_peer="agy-bbbb2222", kind="VERDICT", summary="Found bug in retry loop", ptr="locked.py#L1-10")
+        hk2 = subprocess.run(
+            [sys.executable, str(DESK_PY), "--home", str(self.home), "hook-check"],
+            input=empty_payload,
+            capture_output=True,
+            text=True,
+            env=self.env,
+        )
+        self.assertEqual(hk2.returncode, 0)
+        out2 = json.loads(hk2.stdout)
+        self.assertIn("injectSteps", out2)
+        self.assertIn("Found bug in retry loop", json.dumps(out2))
+
+        hk3 = subprocess.run(
+            [sys.executable, str(DESK_PY), "--home", str(self.home), "hook-check"],
+            input=empty_payload,
+            capture_output=True,
+            text=True,
+            env=self.env,
+        )
+        self.assertEqual(hk3.stdout.strip(), "{}")
+
+        # 3. PreToolUse hook-guard denies conflicting edit_file by another peer
+        guard_payload = json.dumps(
+            {
+                "conversationId": "bbbb2222-0000",
+                "hookEventName": "PreToolUse",
+                "cwd": str(self.home),
+                "toolCall": {"name": "edit_file", "args": {"Path": str(self.home / "locked.py")}},
+            }
+        )
+        gd = subprocess.run(
+            [sys.executable, str(DESK_PY), "--home", str(self.home), "hook-guard"],
+            input=guard_payload,
+            capture_output=True,
+            text=True,
+            env=self.env,
+        )
+        self.assertEqual(gd.returncode, 0)
+        gd_obj = json.loads(gd.stdout)
+        self.assertEqual(gd_obj["decision"], "deny")
+        self.assertIn("peer-alpha", gd_obj["reason"])
+
+    def test_05_async_custom_delegation_and_mcp_3_tools(self) -> None:
+        # Delegate a fast custom mock reviewer and wait for verdict + artifact pointer
+        del_res = subprocess.run(
+            [
+                sys.executable,
+                str(DESK_PY),
+                "--home",
+                str(self.home),
+                "delegate",
+                "--as",
+                "agy-lead",
+                "--to",
+                "custom",
+                "--kind",
+                "hole_hunt",
+                "--title",
+                "Audit lock timeout edge case",
+                "--custom-cmd",
+                "printf 'VERDICT: Missing fsync before atomic rename on crash recovery\\n- store.py:42 needs flush\\n'",
+                "--wait",
+            ],
+            capture_output=True,
+            text=True,
+            env=self.env,
+            check=True,
+        )
+        self.assertIn("Missing fsync", del_res.stdout)
+        self.assertIn("PTR:", del_res.stdout)
+
+        # Test 3-tool Stdio MCP server (tools/list has strictly 3 tools)
+        mcp_reqs = "\n".join(
+            [
+                json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+                json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {"name": "desk_sync", "arguments": {"peer": "agy-lead"}},
+                    }
+                ),
+            ]
+        ) + "\n"
+        mcp_proc = subprocess.run(
+            [sys.executable, str(DESK_PY), "--home", str(self.home), "mcp"],
+            input=mcp_reqs,
+            capture_output=True,
+            text=True,
+            env=self.env,
+            check=True,
+        )
+        lines = [json.loads(x) for x in mcp_proc.stdout.splitlines() if x.strip()]
+        self.assertEqual(len(lines), 3)
+        tools = lines[1]["result"]["tools"]
+        self.assertEqual([t["name"] for t in tools], ["desk_sync", "desk_task", "desk_send"])
+        sync_txt = lines[2]["result"]["content"][0]["text"]
+        self.assertIn("VERDICT", sync_txt)
+
+    def test_06_pointer_preview_and_canonical_token_math(self) -> None:
+        sample = self.home / "sample.py"
+        sample.write_text("\n".join(f"line_{i}" for i in range(1, 30)), encoding="utf-8")
+        prev = read_pointer_preview(f"{sample}#L5-8")
+        self.assertTrue(prev["ok"])
+        self.assertIn("   5 | line_5", prev["content"])
+        self.assertNotIn("line_10", prev["content"])
+
+        fake_tr = self.home / "transcript.jsonl"
+        fake_tr.write_text(
+            "\n".join(
+                [
+                    json.dumps({"step_index": 1, "source": "user", "content": "Review lock"}),
+                    json.dumps(
+                        {
+                            "step_index": 2,
+                            "source": "model",
+                            "model": "gemini-4-pro",
+                            "input_tokens": 200,
+                            "cache_read_tokens": 800,
+                            "output_tokens": 50,
+                            "content": "VERDICT: Looks solid.",
+                        }
+                    ),
+                ]
+            ),
+            encoding="utf-8",
+        )
+        parsed = parse_antigravity_transcript(str(fake_tr))
+        self.assertEqual(parsed["canonical_input_tokens"], 1000)
+        self.assertEqual(parsed["cache_hit_pct"], 80.0)
+        self.assertEqual(parsed["final_response"], "VERDICT: Looks solid.")
+
+    def test_07_agy_and_claude_argv_and_extra_dirs(self) -> None:
+        ext_dir = self.home / "external_repo"
+        ext_dir.mkdir(parents=True, exist_ok=True)
+        ext_file = ext_dir / "code-map.md"
+        ext_file.write_text("# map\n", encoding="utf-8")
+
+        ws_dir = self.home / "main_ws"
+        ws_dir.mkdir(parents=True, exist_ok=True)
+
+        dirs = extract_extra_dirs(
+            str(ws_dir),
+            [f"{ext_file}#L1-20"],
+            notes=f"Compare against {ext_dir}",
+        )
+        self.assertIn(str(ext_dir.resolve()), dirs)
+
+        agy_cmd, v1 = build_worker_command(
+            vendor="agy",
+            prompt="Critique proposal",
+            workspace=str(ws_dir),
+            readonly=True,
+            model="gemini-4-neon",
+            effort="xhigh",
+            extra_dirs=dirs,
+        )
+        self.assertEqual(v1, "agy")
+        # Crucial regression guard: `-p=<prompt>` must carry the prompt directly, AFTER flags & `--settings`,
+        # and `gemini-4-neon` + `xhigh` combines cleanly to `--model gemini-4-neon-xhigh`
+        self.assertEqual(agy_cmd[:4], ["agy", "--output-format", "stream-json", "--sandbox"])
+        self.assertIn("--add-dir", agy_cmd)
+        self.assertIn("--model", agy_cmd)
+        self.assertEqual(agy_cmd[agy_cmd.index("--model") + 1], "gemini-4-neon-xhigh")
+        self.assertIn("--settings", agy_cmd)
+        self.assertIn("write_file(*)", agy_cmd[agy_cmd.index("--settings") + 1])
+        self.assertEqual(agy_cmd[-1], "-p=Critique proposal")
+
+        cl_cmd, v2 = build_worker_command(
+            vendor="claude",
+            prompt="Review code",
+            workspace=str(ws_dir),
+            readonly=True,
+            extra_dirs=dirs,
+        )
+        self.assertEqual(v2, "claude")
+        self.assertEqual(cl_cmd[-2:], ["--", "Review code"])
+
+    def test_08_permission_modes_and_failure_notifies_initiator(self) -> None:
+        # 1. `perm_mode="commands"` grants command(*) + execute_url(*) + custom allow_cmds
+        cmd_allow, _ = build_worker_command(
+            vendor="agy",
+            prompt="Render Chrome",
+            workspace=str(self.home),
+            readonly=True,
+            perm_mode="commands",
+            allow_cmds="curl, execute_url(127.0.0.1)",
+        )
+        self.assertIn("--sandbox", cmd_allow)
+        s_json = json.loads(cmd_allow[cmd_allow.index("--settings") + 1])
+        self.assertIn("command(*)", s_json["permissions"]["allow"])
+        self.assertIn("execute_url(*)", s_json["permissions"]["allow"])
+        self.assertIn("command(curl)", s_json["permissions"]["allow"])
+        self.assertIn("execute_url(127.0.0.1)", s_json["permissions"]["allow"])
+
+        # 2. `perm_mode="full"` passes --dangerously-skip-permissions without --sandbox
+        cmd_full, _ = build_worker_command(
+            vendor="agy",
+            prompt="Full render",
+            workspace=str(self.home),
+            readonly=True,
+            perm_mode="full",
+        )
+        self.assertIn("--dangerously-skip-permissions", cmd_full)
+        self.assertNotIn("--sandbox", cmd_full)
+
+        # 3. Tool ERROR in stream-json surfaces exact denied command in verdict & artifact body
+        stream_sample = "\n".join(
+            [
+                json.dumps(
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "conversation_id": "conv-7",
+                            "state": "ERROR",
+                            "step_type": "tool",
+                            "tool_name": "run_command",
+                            "tool_info": {
+                                "name": "run_command",
+                                "parameters": {"CommandLine": "curl -s http://127.0.0.1:8091/"},
+                                "error": {"message": "permission check failed for unsandboxed curl"},
+                            },
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "event": "result",
+                        "result": {
+                            "conversation_id": "conv-7",
+                            "status": "SUCCESS",
+                            "response": "",
+                            "denied_actions": [{"action": "command", "display_name": "Bash"}],
+                        },
+                    }
+                ),
+            ]
+        )
+        body_md, verdict, sref, had_err, diag = _extract_verdict_and_text(stream_sample, "agy")
+        self.assertTrue(had_err)
+        self.assertEqual(sref, "conv-7")
+        self.assertIn("curl -s http://127.0.0.1:8091/", verdict)
+        self.assertIn("--perm-mode commands", body_md)
+        self.assertTrue(diag["tool_errors"])
+
+        # 4. Any worker failure (`failed` or `blocked`) posts KIND:BLOCKED notification to initiator inbox
+        store = DeskStore(self.home)
+        t = store.create_task(
+            kind="research",
+            title="Check port 8091",
+            creator_peer="claude-init",
+            assignee_peer="agy-t-001",
+            emit_dispatch_msg=False,
+        )
+        store.update_task(
+            t["task_id"],
+            status="failed",
+            result_ptr=str(self.home / "err.md"),
+            verdict="Worker crashed rc=1",
+            check_status="rc=1",
+            actor_peer="agy-t-001",
+            notify_peer="claude-init",
+        )
+        unread = store.recv_unread("claude-init")
+        self.assertEqual(len(unread), 1)
+        self.assertEqual(unread[0]["kind"], "BLOCKED")
+        self.assertIn("Worker crashed rc=1", unread[0]["wire_text"])
+
+    def test_09_warm_worker_reuse_preserves_peer_and_session(self) -> None:
+        store = DeskStore(self.home)
+        t1 = store.create_task(
+            kind="critique",
+            title="Initial UX audit",
+            creator_peer="claude-lead",
+            assignee_peer="agy-t-001",
+            workspace=str(self.home),
+            input_ptrs=["docs/ux.md#L1-50"],
+            emit_dispatch_msg=False,
+        )
+        store.upsert_peer(
+            peer_id="agy-t-001",
+            vendor="agy",
+            role="critique",
+            transport="headless",
+            session_id="conv-warm-999",
+            cwd=str(self.home),
+            model="gemini-4-neon-high",
+            status="idle",
+        )
+        store.upsert_worker(
+            worker_id="W-T-001-111",
+            task_id=t1["task_id"],
+            vendor="agy",
+            peer_id="agy-t-001",
+            session_ref="conv-warm-999",
+            cwd=str(self.home),
+            status="done",
+            exit_code=0,
+            finished_at=100.0,
+        )
+        store.update_task(t1["task_id"], status="review", verdict="Found 3 traps", actor_peer="agy-t-001")
+
+        reusable = list_reusable_workers(store, workspace=str(self.home))
+        self.assertEqual(len(reusable), 1)
+        self.assertEqual(reusable[0]["peer_id"], "agy-t-001")
+        self.assertEqual(reusable[0]["session_ref"], "conv-warm-999")
+
+        t2 = store.create_task(
+            kind="code_review",
+            title="Follow-up check on UX traps",
+            creator_peer="claude-lead",
+            workspace=str(self.home),
+            input_ptrs=["src/ui.ts#L10-40"],
+            emit_dispatch_msg=False,
+        )
+        w2, spec_path = prepare_worker_spec(
+            store,
+            task=t2,
+            vendor="auto",
+            caller_peer="claude-lead",
+            reuse_ref="@agy-t-001",
+        )
+        # Reusing @agy-t-001 preserves its exact peer_id and passes `--conversation conv-warm-999`!
+        self.assertEqual(w2["peer_id"], "agy-t-001")
+        self.assertEqual(w2["session_ref"], "conv-warm-999")
+        spec_obj = json.loads(spec_path.read_text(encoding="utf-8"))
+        self.assertIn("--conversation", spec_obj["cmd"])
+        self.assertIn("conv-warm-999", spec_obj["cmd"])
+
+    def test_10_keep_going_error_and_need_data_protocol(self) -> None:
+        # 1. Spawned worker hits an error, KEEPS GOING, completes partial audit, and emits ERROR_REPORT + NEED_DATA
+        del_res = subprocess.run(
+            [
+                sys.executable,
+                str(DESK_PY),
+                "--home",
+                str(self.home),
+                "delegate",
+                "--as",
+                "claude-init",
+                "--to",
+                "custom",
+                "--kind",
+                "code_review",
+                "--title",
+                "Audit cross-repo integration",
+                "--custom-cmd",
+                (
+                    "printf 'VERDICT: Core pipeline clean, external v20 diff unreadable\\n"
+                    "ERROR_REPORT: read_file(/ext/v20.diff) failed outside sandbox\\n"
+                    "NEED_DATA: Export v20 git diff to /tmp/v20.diff and pass --ptr /tmp/v20.diff\\n"
+                    "- engine.py:44 verified clean\\n'"
+                ),
+                "--wait",
+            ],
+            capture_output=True,
+            text=True,
+            env=self.env,
+            check=True,
+        )
+        # Task finishes cleanly (`review` / `CHK:needs-data`) AND prints the error/missing-data report directly to initiator!
+        self.assertIn("CHK:needs-data", del_res.stdout)
+        self.assertIn("Export v20 git diff", del_res.stdout)
+
+        # Initiator inbox receives BOTH the VERDICT and the explicit KIND:NEED_DATA (CHECK:keep-going) wire message!
+        store = DeskStore(self.home)
+        unread = store.recv_unread("claude-init", mark_read=False)
+        kinds = [m["kind"] for m in unread]
+        self.assertIn("VERDICT", kinds)
+        self.assertIn("NEED_DATA", kinds)
+        nd_msg = [m for m in unread if m["kind"] == "NEED_DATA"][0]
+        self.assertEqual(nd_msg["check_badge"], "keep-going")
+        self.assertLessEqual(nd_msg["est_tokens"], 40)
+
+        # Proactive CLI alert surfaces pending NEED_DATA / ERROR on next `desk status` call for @claude-init
+        env_init = dict(self.env)
+        env_init["AGENT_DESK_PEER"] = "claude-init"
+        st_res = subprocess.run(
+            [sys.executable, str(DESK_PY), "--home", str(self.home), "status"],
+            capture_output=True,
+            text=True,
+            env=env_init,
+            check=True,
+        )
+        self.assertIn("WORKER ERROR / NEED_DATA ALERT FOR @claude-init", st_res.stdout)
+
+        # Direct mid-run CLI `desk report-error` also works within <=40-tok protocol budget
+        rep_res = subprocess.run(
+            [
+                sys.executable,
+                str(DESK_PY),
+                "--home",
+                str(self.home),
+                "report-error",
+                "--as",
+                "agy-worker-2",
+                "--to",
+                "@claude-init",
+                "--task",
+                "T-001",
+                "--msg",
+                "Missing benchmark JSON",
+                "--need",
+                "Generate /tmp/bench.json",
+            ],
+            capture_output=True,
+            text=True,
+            env=self.env,
+            check=True,
+        )
+        self.assertIn("KIND:NEED_DATA", rep_res.stdout)
+        self.assertIn("CHECK:keep-going", rep_res.stdout)
+
+    def test_11_auto_adopt_connecting_sessions(self) -> None:
+        # 1. CLI call with ANTIGRAVITY_CONVERSATION_ID auto-adopts session silently without `desk adopt`
+        env_agy = dict(self.env)
+        env_agy["ANTIGRAVITY_CONVERSATION_ID"] = "abcd1234-5678-90ef-1111-222233334444"
+        env_agy.pop("AGENT_DESK_PEER", None)
+        st_res = subprocess.run(
+            [sys.executable, str(DESK_PY), "--home", str(self.home), "--json", "status"],
+            capture_output=True,
+            text=True,
+            env=env_agy,
+            check=True,
+        )
+        st_obj = json.loads(st_res.stdout)
+        adopted = [p for p in st_obj["peers"] if p["peer_id"] == "agy-abcd1234"]
+        self.assertEqual(len(adopted), 1)
+        self.assertEqual(adopted[0]["session_id"], "abcd1234-5678-90ef-1111-222233334444")
+        self.assertEqual(adopted[0]["role"], "lead")
+
+        # 2. Server-side `auto_adopt_connected_peers` retroactively links unadopted task creators
+        #    (e.g. `@prep`) to discovered local sessions while leaving headless workers untouched
+        store = DeskStore(self.home)
+        store.create_task(
+            kind="hole_hunt",
+            title="Check prep pipeline",
+            creator_peer="prep",
+            assignee_peer="agy-t-099",
+            workspace="/tmp/prep-ws",
+            emit_dispatch_msg=False,
+        )
+        store.upsert_peer(
+            peer_id="agy-t-099",
+            vendor="agy",
+            role="hole_hunt",
+            transport="headless",
+            session_id="",
+            cwd="/tmp/prep-ws",
+            status="idle",
+        )
+        discovered = [
+            {
+                "session_id": "sess-prep-998877",
+                "vendor": "claude",
+                "name": "prep",
+                "pid": 42424,
+                "alive": True,
+                "cwd": "/tmp/prep-ws",
+                "git_branch": "feat/prep",
+                "main_model": "claude-opus-4-6",
+            }
+        ]
+        peers_after = auto_adopt_connected_peers(
+            store,
+            store.list_peers(),
+            store.list_tasks(),
+            store.list_messages(limit=50),
+            discovered,
+        )
+        prep_rows = [p for p in peers_after if p["peer_id"] == "prep"]
+        self.assertEqual(len(prep_rows), 1)
+        self.assertEqual(prep_rows[0]["session_id"], "sess-prep-998877")
+        self.assertEqual(prep_rows[0]["vendor"], "claude")
+        self.assertEqual(prep_rows[0]["role"], "lead")
+        self.assertEqual(prep_rows[0]["model"], "claude-opus-4-6")
+
+        worker_rows = [p for p in peers_after if p["peer_id"] == "agy-t-099"]
+        self.assertEqual(worker_rows[0]["transport"], "headless")
+
+    def test_12_ui_brightness_and_time_span_inactive_switch(self) -> None:
+        html = render_dashboard_html({"port": 8795, "pid": 1234}, "sec")
+        # 2nd +10% brighter non-bright fonts
+        self.assertIn("--fg-main: #b2b2b2;", html)
+        self.assertIn("--fg-bright: #a09e98;", html)
+        self.assertIn("--fg-muted: #7d848f;", html)
+        # Excluded bright elements kept untouched
+        self.assertIn(".badge-count-bright {\n    background: #232730; color: #d5d9e2;", html)
+        self.assertIn("color: #b4b9c4;", html)
+        self.assertIn(".btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }", html)
+        # +20% brighter lines in tree view & graphs
+        self.assertIn("border-left: 1.5px solid #464e5c;", html)
+        self.assertIn("DISPATCH: '#6292d9'", html)
+        # Time-span inactive items switch (Remove by default, Gray out option)
+        self.assertIn('id="flowInactiveModeSel"', html)
+        self.assertIn('<option value="remove" selected>Inactive: Remove</option>', html)
+        self.assertIn('<option value="grayout">Inactive: Gray out</option>', html)
+        self.assertIn("inactiveMode: 'remove'", html)
+
+        # Validate embedded JS syntax if `node` is present on host
+        import shutil
+        node_bin = shutil.which("node")
+        if node_bin:
+            script_body = html.split("<script>", 1)[1].rsplit("</script>", 1)[0]
+            js_file = self.home / "dashboard_check.js"
+            js_file.write_text(script_body, encoding="utf-8")
+            chk = subprocess.run([node_bin, "--check", str(js_file)], capture_output=True, text=True)
+            self.assertEqual(chk.returncode, 0, f"JS syntax error: {chk.stderr}")
+
+    def test_13_error_explanation_reason_and_handling_modes(self) -> None:
+        html = render_dashboard_html({"port": 8795, "pid": 1234}, "sec")
+        self.assertIn("function buildErrorExplanation(", html)
+        self.assertIn("function renderErrorExplanationHtml(", html)
+        self.assertIn("CONTINUED WITH ERROR INFO", html)
+        self.assertIn("PROCESS STOPPED", html)
+
+        import shutil
+        node_bin = shutil.which("node")
+        if node_bin:
+            script_body = html.split("<script>", 1)[1].rsplit("</script>", 1)[0]
+            # Stub minimal DOM globals before running dashboard script & testing buildErrorExplanation directly
+            harness = (
+                "global.window = {addEventListener:()=>{}, innerHeight:900};\n"
+                "global.document = {addEventListener:()=>{}, querySelectorAll:()=>[], getElementById:()=>({addEventListener:()=>{}, style:{}, classList:{add:()=>{},remove:()=>{},toggle:()=>{},contains:()=>false}, value:''}), documentElement:{style:{setProperty:()=>{},getPropertyValue:()=>''}}, body:{style:{}}};\n"
+                "global.fetch = () => Promise.resolve({json:()=>Promise.resolve({ok:false})});\n"
+                "global.setInterval = () => 0;\n"
+                + script_body
+                + """
+STATE = {
+  initiator_aliases: {},
+  tasks: [
+    {task_id:'T-030', status:'review', check_status:'ok+err', verdict:'Bit-identical fixes cut runtime ~45%.', creator_peer:'cl-core', assignee_peer:'agy-t-030'},
+    {task_id:'T-007', status:'blocked', check_status:'perm-denied', verdict:'Headless permission denied for: command', creator_peer:'cl-ui', assignee_peer:'agy-t-007'},
+    {task_id:'T-014', status:'failed', check_status:'rc=1', verdict:'ERROR: interrupted', creator_peer:'cl-api', assignee_peer:'agy-t-014'}
+  ],
+  workers: [
+    {worker_id:'W-30', task_id:'T-030', peer_id:'agy-t-030', status:'done', exit_code:0},
+    {worker_id:'W-07', task_id:'T-007', peer_id:'agy-t-007', status:'blocked', exit_code:0},
+    {worker_id:'W-14', task_id:'T-014', peer_id:'agy-t-014', status:'interrupted', exit_code:1}
+  ],
+  messages: [
+    {msg_id:62, task_id:'T-030', from_peer:'agy-t-030', to_peer:'cl-core', kind:'VERDICT', check_badge:'ok+err', summary:'Bit-identical fixes...', wire_text:'KIND:VERDICT | TASK:T-030 | CHECK:ok+err | MSG:Bit-identical fixes...'},
+    {msg_id:63, task_id:'T-030', from_peer:'agy-t-030', to_peer:'cl-core', kind:'ERROR', check_badge:'keep-going', summary:'Kept going; read_file(/workspace/ref/cas...', wire_text:'KIND:ERROR | TASK:T-030 | CHECK:keep-going | MSG:Kept going; read_file(/workspace/ref/cas...'}
+  ]
+};
+const art30 = [
+  '   1 | # T-030 · RESEARCH (agy)',
+  '   5 | - **Exit Code**: `0`',
+  '  10 | ## Initiator Error & Missing-Data Report (for `@cl-core`)',
+  '  11 | - **Tool Error**: `read_file(/workspace/benchmarks/ref/sample_01/run2.prof.txt): file does not exist`'
+].join('\\n');
+const e30 = buildErrorExplanation({msg_id:63, kind:'ERROR', task_id:'T-030'}, art30);
+const e07 = buildErrorExplanation({kind:'BLOCKED', task_id:'T-007'}, '');
+const e14 = buildErrorExplanation({task_id:'T-014'}, '');
+console.log(JSON.stringify({e30, e07, e14}));
+"""
+            )
+            js_file = self.home / "err_explain_harness.js"
+            js_file.write_text(harness, encoding="utf-8")
+            run = subprocess.run([node_bin, str(js_file)], capture_output=True, text=True, check=True)
+            out = json.loads(run.stdout.strip().splitlines()[-1])
+
+            # Case 1: Continued with error information (untruncated reason from artifact + kept going)
+            self.assertTrue(out["e30"]["isContinued"])
+            self.assertIn("run2.prof.txt): file does not exist", out["e30"]["reasons"][0])
+            self.assertIn("did NOT stop", out["e30"]["handlingTitle"])
+            self.assertIn("Bit-identical fixes", out["e30"]["deliveredVerdict"])
+
+            # Case 2: Stopped process (blocked by headless permission check)
+            self.assertFalse(out["e07"]["isContinued"])
+            self.assertTrue(out["e07"]["isPermDenied"])
+            self.assertIn("Process STOPPED", out["e07"]["handlingTitle"])
+            self.assertTrue(out["e07"]["canRetryCmds"])
+
+            # Case 3: Stopped process (failed / interrupted rc=1)
+            self.assertFalse(out["e14"]["isContinued"])
+            self.assertIn("Process STOPPED", out["e14"]["handlingTitle"])
+            self.assertIn("rc=1", out["e14"]["handlingPill"])
+
+    def test_14_one_initiator_per_group_26h_span_and_sequence_sync(self) -> None:
+        # 1. Server-side 1-initiator-per-group engine: shared worker & initiator->initiator communication
+        #    NEVER merge two initiators into one group; shared worker belongs to earliest creator (`min created_at`),
+        #    and cross-group links appear as `crossRefs` leaves.
+        peers = [
+            {"peer_id": "cl-api", "vendor": "claude", "role": "lead", "transport": "cli", "cwd": "/ws/a", "status": "idle"},
+            {"peer_id": "cl-core", "vendor": "claude", "role": "lead", "transport": "cli", "cwd": "/ws/b", "status": "idle"},
+            {"peer_id": "agy-t-002", "vendor": "agy", "role": "hole_hunt", "transport": "headless", "cwd": "/ws/a", "status": "idle"},
+        ]
+        # Listed DESC by updated_at just like store.list_tasks() to verify deterministic earliest-created ownership!
+        tasks = [
+            {
+                "task_id": "T-003",
+                "kind": "critique",
+                "title": "Direct cross-initiator check",
+                "creator_peer": "cl-api",
+                "assignee_peer": "cl-core",
+                "workspace": "/ws/a",
+                "status": "done",
+                "created_at": 300.0,
+                "updated_at": 310.0,
+            },
+            {
+                "task_id": "T-002B",
+                "kind": "hole_hunt",
+                "title": "Reuse shared worker from cl-core",
+                "creator_peer": "cl-core",
+                "assignee_peer": "agy-t-002",
+                "workspace": "/ws/b",
+                "status": "done",
+                "created_at": 200.0,
+                "updated_at": 250.0,
+            },
+            {
+                "task_id": "T-002A",
+                "kind": "hole_hunt",
+                "title": "Initial worker spawn from cl-api",
+                "creator_peer": "cl-api",
+                "assignee_peer": "agy-t-002",
+                "workspace": "/ws/a",
+                "status": "done",
+                "created_at": 100.0,
+                "updated_at": 150.0,
+            },
+        ]
+        messages = [
+            {"msg_id": 1, "task_id": "T-003", "from_peer": "cl-api", "to_peer": "cl-core", "kind": "QUESTION", "created_at": 305.0},
+        ]
+        groups = build_initiator_groups(peers, tasks, messages, {}, {})
+        by_init = {g["initiator"]: g for g in groups}
+        self.assertEqual(set(by_init.keys()), {"cl-api", "cl-core"})
+
+        g_api = by_init["cl-api"]
+        g_core = by_init["cl-core"]
+        self.assertEqual([m["peer_id"] for m in g_api["members"]], ["cl-api", "agy-t-002"])
+        self.assertEqual([c["peer_id"] for c in g_api["roots"][0]["children"]], ["agy-t-002"])
+        self.assertEqual([m["peer_id"] for m in g_core["members"]], ["cl-core"])
+        self.assertEqual(g_core["roots"][0]["children"], [])
+
+        # Cross-group references recorded without merging groups
+        refs_api = {r["peer_id"]: r for r in g_api["crossRefs"]}
+        refs_core = {r["peer_id"]: r for r in g_core["crossRefs"]}
+        self.assertIn("cl-core", refs_api)
+        self.assertTrue(refs_api["cl-core"]["is_initiator"])
+        self.assertEqual(refs_api["cl-core"]["target_group"], "cl-core")
+        self.assertIn("agy-t-002", refs_core)
+        self.assertFalse(refs_core["agy-t-002"]["is_initiator"])
+        self.assertEqual(refs_core["agy-t-002"]["target_group"], "cl-api")
+
+        # 2. Frontend UX & runtime checks (26h default rolling span, cross-group edge dash, left-pane -> sequence sync)
+        html = render_dashboard_html({"port": 8795, "pid": 1234}, "sec")
+        self.assertIn("DEFAULT_FLOW_SPAN_SECONDS = 26 * 3600", html)
+        self.assertIn("initiator-card", html)
+        self.assertIn("cross-ref-leaf", html)
+        self.assertIn('stroke-dasharray="7 3"', html)
+
+        import shutil
+        node_bin = shutil.which("node")
+        if node_bin:
+            script_body = html.split("<script>", 1)[1].rsplit("</script>", 1)[0]
+            harness = (
+                "const els = {};\n"
+                "function mkEl() { return {addEventListener:()=>{}, style:{}, classList:{add:()=>{},remove:()=>{},toggle:()=>{},contains:()=>false}, setAttribute:()=>{}, getAttribute:()=>'', querySelectorAll:()=>[], innerHTML:'', textContent:'', value:'', clientWidth:640}; }\n"
+                "global.window = {addEventListener:()=>{}, innerHeight:900};\n"
+                "global.document = {addEventListener:()=>{}, querySelectorAll:()=>[], getElementById:(id)=>(els[id]||(els[id]=mkEl())), documentElement:{style:{setProperty:()=>{},getPropertyValue:()=>''}}, body:{style:{}}};\n"
+                "global.fetch = () => Promise.resolve({json:()=>Promise.resolve({ok:false})});\n"
+                "global.setInterval = () => 0;\n"
+                + script_body
+                + """
+const now = Date.now() / 1000;
+STATE = {
+  initiator_aliases: {},
+  initiator_groups: [
+    {
+      id: 'tree-0', initiator: 'cl-api', isInitiatorTree: true, workspace: '/ws/a', wsShort: 'ws/a',
+      members: [
+        {peer_id:'cl-api', vendor:'claude', is_initiator:true, children:[{peer_id:'agy-t-002', vendor:'agy', parent_peer:'cl-api', children:[], subagents:[]}], subagents:[{subagent_id:'sub-99', agent_type:'Explore', description:'Audit UI', finished:true, updated_at: now - 1800}]},
+        {peer_id:'agy-t-002', vendor:'agy', parent_peer:'cl-api', children:[], subagents:[]}
+      ],
+      roots: [{peer_id:'cl-api', vendor:'claude', is_initiator:true, children:[{peer_id:'agy-t-002', vendor:'agy', parent_peer:'cl-api', children:[], subagents:[]}], subagents:[{subagent_id:'sub-99', agent_type:'Explore', description:'Audit UI', finished:true, updated_at: now - 1800}]}],
+      tasks: [{task_id:'T-002A', creator_peer:'cl-api', assignee_peer:'agy-t-002', status:'done', created_at: now - 7200, updated_at: now - 7000}],
+      totalSubagents: 1,
+      crossRefs: [{peer_id:'cl-core', target_group:'cl-core', is_initiator:true, vendor:'claude', dir:'out', task_ids:['T-003'], msg_count:1, last_ts: now - 3600}]
+    },
+    {
+      id: 'tree-1', initiator: 'cl-core', isInitiatorTree: true, workspace: '/ws/b', wsShort: 'ws/b',
+      members: [
+        {peer_id:'cl-core', vendor:'claude', is_initiator:true, children:[{peer_id:'agy-old', vendor:'agy', parent_peer:'cl-core', children:[], subagents:[]}], subagents:[]},
+        {peer_id:'agy-old', vendor:'agy', parent_peer:'cl-core', children:[], subagents:[]}
+      ],
+      roots: [{peer_id:'cl-core', vendor:'claude', is_initiator:true, children:[{peer_id:'agy-old', vendor:'agy', parent_peer:'cl-core', children:[], subagents:[]}], subagents:[]}],
+      tasks: [{task_id:'T-OLD', creator_peer:'cl-core', assignee_peer:'agy-old', status:'done', created_at: now - 40*3600, updated_at: now - 39*3600}],
+      totalSubagents: 0,
+      crossRefs: []
+    }
+  ],
+  peers: [
+    {peer_id:'cl-api', vendor:'claude', status:'idle', last_seen_at: now - 3600},
+    {peer_id:'agy-t-002', vendor:'agy', transport:'headless', status:'idle', last_seen_at: now - 7000},
+    {peer_id:'cl-core', vendor:'claude', status:'idle', last_seen_at: now - 40*3600},
+    {peer_id:'agy-old', vendor:'agy', transport:'headless', status:'idle', last_seen_at: now - 40*3600}
+  ],
+  tasks: [
+    {task_id:'T-002A', kind:'hole_hunt', creator_peer:'cl-api', assignee_peer:'agy-t-002', status:'done', created_at: now - 7200, updated_at: now - 7000},
+    {task_id:'T-OLD', kind:'critique', creator_peer:'cl-core', assignee_peer:'agy-old', status:'done', created_at: now - 40*3600, updated_at: now - 39*3600}
+  ],
+  workers: [],
+  messages: [
+    {msg_id:10, task_id:'T-002A', from_peer:'cl-api', to_peer:'agy-t-002', kind:'DISPATCH', summary:'hunt', wire_text:'KIND:DISPATCH', created_at: now - 7200},
+    {msg_id:11, task_id:'T-OLD', from_peer:'cl-core', to_peer:'agy-old', kind:'DISPATCH', summary:'old', wire_text:'KIND:DISPATCH', created_at: now - 40*3600}
+  ],
+  agent_activities: {
+    'cl-api': {subagents:[{subagent_id:'sub-99', agent_type:'Explore', description:'Audit UI', finished:true, updated_at: now - 1800}]}
+  }
+};
+
+// A) 26h rolling span default excludes 40h-old peer and keeps 2h-old peer
+const defPreset = FLOW_TIME_FILTER.preset;
+const defRelS = FLOW_TIME_FILTER.fromRelS;
+const span26 = getActiveSpanInfo(STATE);
+const hasRecent26 = span26.activePeers.has('cl-api') && span26.activePeers.has('agy-t-002');
+const hasOld26 = span26.activePeers.has('agy-old');
+
+setFlowTimePreset('all');
+const spanAll = getActiveSpanInfo(STATE);
+const hasOldAll = spanAll.activePeers.has('agy-old');
+
+// B) Sequence diagram switches group when clicking ANY group item in Left Pane (even if FOCUS_PEER was on another group!)
+VIEW_MODE = 'sequence';
+FOCUS_PEER = 'cl-api';
+ACTIVE_SEQ_GROUP_INITIATOR = 'cl-api';
+
+// Selecting initiator or item in 'cl-core' switches ACTIVE_SEQ_GROUP_INITIATOR to 'cl-core' and clears cross-group FOCUS_PEER
+selectPeerItem('cl-core', '', 'claude', 0, '', '@cl-core', 'cl-core');
+const afterCoreGroup = ACTIVE_SEQ_GROUP_INITIATOR;
+const afterCoreFocus = FOCUS_PEER;
+const seqSelEl = document.getElementById('seqGroupSelect');
+const seqSvgEl = document.getElementById('seqDiagramSvgContainer');
+const seqSelAfterCore = seqSelEl ? seqSelEl.innerHTML : '';
+const seqSvgAfterCore = seqSvgEl ? seqSvgEl.innerHTML : '';
+
+// Selecting subagent inside 'cl-api' switches sequence diagram back to 'cl-api'
+selectSubagentItem('cl-api', 'sub-99', 'Audit UI');
+const afterSubGroup = ACTIVE_SEQ_GROUP_INITIATOR;
+const seqSelAfterSub = seqSelEl ? seqSelEl.innerHTML : '';
+const seqSvgAfterSub = seqSvgEl ? seqSvgEl.innerHTML : '';
+
+// Selecting cross-ref leaf pointing to 'cl-core' switches sequence diagram to 'cl-core'
+selectCrossRefLeaf('cl-core', 'cl-core');
+const afterCrossRefGroup = ACTIVE_SEQ_GROUP_INITIATOR;
+
+// Verify unified Left Pane rendering (1 initiator card as root, cross-ref-leaf present, no separate cluster-head)
+renderSessions(STATE);
+const sessionsHtml = document.getElementById('sessionsList').innerHTML;
+
+console.log(JSON.stringify({
+  defPreset, defRelS, removeDefault: span26.removeInactive,
+  hasRecent26, hasOld26, hasOldAll,
+  afterCoreGroup, afterCoreFocus, seqSelAfterCore, seqSvgAfterCore,
+  afterSubGroup, seqSelAfterSub, seqSvgAfterSub, afterCrossRefGroup,
+  hasCrossRefLeaf: sessionsHtml.includes('cross-ref-leaf'),
+  hasSeparateClusterHead: sessionsHtml.includes('class="cluster-head"')
+}));
+"""
+            )
+            js_file = self.home / "ux_26h_seq_harness.js"
+            js_file.write_text(harness, encoding="utf-8")
+            run = subprocess.run([node_bin, str(js_file)], capture_output=True, text=True, check=True)
+            out = json.loads(run.stdout.strip().splitlines()[-1])
+
+            self.assertEqual(out["defPreset"], "26h")
+            self.assertEqual(out["defRelS"], 26 * 3600)
+            self.assertTrue(out["removeDefault"])
+            self.assertTrue(out["hasRecent26"])
+            self.assertFalse(out["hasOld26"])
+            self.assertTrue(out["hasOldAll"])
+
+            self.assertEqual(out["afterCoreGroup"], "cl-core")
+            self.assertEqual(out["afterCoreFocus"], "")
+            self.assertIn('value="cl-core" selected', out["seqSelAfterCore"])
+            self.assertIn("@cl-core", out["seqSvgAfterCore"])
+            self.assertIn("seq-edge-group", out["seqSvgAfterCore"])
+
+            self.assertEqual(out["afterSubGroup"], "cl-api")
+            self.assertIn('value="cl-api" selected', out["seqSelAfterSub"])
+            self.assertIn("@cl-api", out["seqSvgAfterSub"])
+            self.assertIn("seq-edge-group", out["seqSvgAfterSub"])
+            self.assertEqual(out["afterCrossRefGroup"], "cl-core")
+            self.assertTrue(out["hasCrossRefLeaf"])
+            self.assertFalse(out["hasSeparateClusterHead"])
+
+
+if __name__ == "__main__":
+    unittest.main()

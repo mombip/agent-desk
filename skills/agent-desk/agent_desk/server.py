@@ -1,0 +1,821 @@
+"""Local HTTP/JSON daemon with atomic directory lock, dynamic port discovery, and human-only gate secret."""
+
+from __future__ import annotations
+
+import fcntl
+import http.client
+import json
+import os
+import secrets
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, Optional, Tuple
+
+from . import __version__
+from .inspector import (
+    auto_adopt_connected_peers,
+    build_initiator_groups,
+    collect_agent_activities,
+    detect_git_dirty_and_conflicts,
+    discover_local_sessions,
+    get_model_catalog,
+    inspect_session_detail,
+    pid_alive,
+    read_pointer_preview,
+    resolve_initiator_aliases,
+    save_spawn_defaults,
+)
+from .protocol import ProtocolError
+from .runner import (
+    collect_script_summary,
+    launch_detached_supervisor,
+    list_reusable_workers,
+    pick_opposite_vendor,
+    prepare_worker_spec,
+    resolve_reusable_worker,
+    spawn_delegated_worker,
+    stop_worker,
+)
+from .store import DeskStore, get_home_dir
+
+DEFAULT_BASE_PORT = 8795
+
+
+class AtomicDirLock:
+    """Cross-process atomic directory lock (`startup.lockdir`) with stale-PID recovery."""
+
+    def __init__(self, lock_dir: Path, stale_after_s: float = 12.0) -> None:
+        self.lock_dir = lock_dir
+        self.owner_file = lock_dir / "owner.json"
+        self.stale_after_s = stale_after_s
+        self.acquired = False
+
+    def try_acquire(self) -> bool:
+        try:
+            os.mkdir(self.lock_dir)
+            self.owner_file.write_text(
+                json.dumps({"pid": os.getpid(), "ts": time.time()}),
+                encoding="utf-8",
+            )
+            self.acquired = True
+            return True
+        except FileExistsError:
+            # Check if stale holder crashed
+            try:
+                meta = json.loads(self.owner_file.read_text(encoding="utf-8"))
+                holder_pid = int(meta.get("pid") or 0)
+                ts = float(meta.get("ts") or 0.0)
+                if (not pid_alive(holder_pid)) or (time.time() - ts > self.stale_after_s):
+                    self._force_break()
+                    return self.try_acquire()
+            except Exception:
+                try:
+                    st = self.lock_dir.stat()
+                    if time.time() - st.st_mtime > self.stale_after_s:
+                        self._force_break()
+                        return self.try_acquire()
+                except OSError:
+                    pass
+            return False
+
+    def _force_break(self) -> None:
+        try:
+            if self.owner_file.exists():
+                self.owner_file.unlink()
+            os.rmdir(self.lock_dir)
+        except OSError:
+            pass
+
+    def release(self) -> None:
+        if not self.acquired:
+            return
+        self._force_break()
+        self.acquired = False
+
+
+def read_service_info(home_dir: Path) -> Optional[Dict[str, Any]]:
+    sf = home_dir / "service.json"
+    if not sf.exists():
+        return None
+    try:
+        return json.loads(sf.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+_INPROC_START_LOCK = threading.Lock()
+
+
+def local_http_json(
+    url: str,
+    method: str = "GET",
+    path: str = "/",
+    payload: Optional[Dict[str, Any]] = None,
+    headers: Optional[Dict[str, str]] = None,
+    timeout: float = 15.0,
+) -> Dict[str, Any]:
+    """Direct 127.0.0.1 HTTP JSON helper (never routes localhost traffic to external HTTP proxies)."""
+    parsed = urllib.parse.urlparse(url)
+    host = parsed.hostname or "127.0.0.1"
+    port = int(parsed.port or DEFAULT_BASE_PORT)
+    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        body = json.dumps(payload).encode("utf-8") if payload is not None else None
+        hdrs = dict(headers or {})
+        if body is not None:
+            hdrs["Content-Type"] = "application/json"
+            hdrs["Content-Length"] = str(len(body))
+        conn.request(method, path, body=body, headers=hdrs)
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8", errors="replace")
+        try:
+            return json.loads(raw) if raw.strip() else {"ok": resp.status < 400}
+        except Exception:
+            return {"ok": False, "error": f"HTTP {resp.status}: {raw[:300]}"}
+    finally:
+        conn.close()
+
+
+def probe_health(url: str, timeout: float = 0.45) -> Optional[Dict[str, Any]]:
+    try:
+        data = local_http_json(url, "GET", "/api/health", timeout=timeout)
+        if data.get("service") == "agent-desk":
+            return data
+    except Exception:
+        pass
+    return None
+
+
+def ensure_service(home_dir: Optional[Path] = None, preferred_port: Optional[int] = None) -> Dict[str, Any]:
+    """Return live service metadata, starting the background daemon once under an atomic dir lock if needed."""
+    hdir = home_dir or get_home_dir()
+    with _INPROC_START_LOCK:
+        info = read_service_info(hdir)
+        if info and info.get("url") and probe_health(info["url"]):
+            return info
+
+        lock = AtomicDirLock(hdir / "startup.lockdir")
+        deadline = time.time() + 6.0
+        while time.time() < deadline:
+            info = read_service_info(hdir)
+            if info and info.get("url") and probe_health(info["url"]):
+                return info
+
+            if lock.try_acquire():
+                try:
+                    info = read_service_info(hdir)
+                    if info and info.get("url") and probe_health(info["url"]):
+                        return info
+
+                    pkg_root = str(Path(__file__).resolve().parent.parent)
+                    port_arg = str(preferred_port or os.environ.get("AGENT_DESK_PORT") or DEFAULT_BASE_PORT)
+                    log_file = hdir / "daemon.log"
+                    env = os.environ.copy()
+                    env["AGENT_DESK_HOME"] = str(hdir)
+                    env["PYTHONPATH"] = pkg_root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+                    with open(log_file, "a", encoding="utf-8") as lf:
+                        proc = subprocess.Popen(
+                            [sys.executable, "-m", "agent_desk.server", "--port", port_arg],
+                            cwd=pkg_root,
+                            stdout=lf,
+                            stderr=subprocess.STDOUT,
+                            env=env,
+                            start_new_session=True,
+                        )
+                        proc.returncode = 0  # Intentionally detached daemon; suppress Popen.__del__ warning
+
+                    boot_deadline = time.time() + 4.5
+                    while time.time() < boot_deadline:
+                        info = read_service_info(hdir)
+                        if info and info.get("url") and probe_health(info["url"], timeout=0.35):
+                            return info
+                        time.sleep(0.05)
+                    raise RuntimeError(f"Agent Desk daemon did not become healthy; check {log_file}")
+                finally:
+                    lock.release()
+            time.sleep(0.06)
+
+    raise RuntimeError("Timed out waiting for Agent Desk startup lock")
+
+
+def _bind_available_server(host: str, base_port: int, handler_cls) -> Tuple[ThreadingHTTPServer, int]:
+    """Bind preferred base_port, scanning +30 ports, then falling back to OS ephemeral port 0."""
+    candidates = list(range(base_port, base_port + 30)) + [0] if base_port > 0 else [0]
+    last_err: Optional[Exception] = None
+    for port in candidates:
+        try:
+            httpd = ThreadingHTTPServer((host, port), handler_cls)
+            httpd.daemon_threads = True
+            actual_port = int(httpd.server_address[1])
+            return httpd, actual_port
+        except OSError as exc:
+            last_err = exc
+            continue
+    raise RuntimeError(f"Unable to bind localhost port: {last_err}")
+
+
+def _get_or_create_ui_secret(home_dir: Path) -> str:
+    sec_path = home_dir / "ui.secret"
+    if sec_path.exists():
+        try:
+            val = sec_path.read_text(encoding="utf-8").strip()
+            if len(val) >= 16:
+                return val
+        except Exception:
+            pass
+    val = secrets.token_urlsafe(24)
+    fd = os.open(str(sec_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(val)
+    return val
+
+
+def build_handler(store: DeskStore, service_meta: Dict[str, Any], ui_secret: str):
+    from .ui_html import FAVICON_ICO_BYTES, FAVICON_SVG, render_dashboard_html
+
+    class DeskRequestHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return  # Quiet local daemon logs
+
+        def _send_json(self, payload: Any, status: int = 200) -> None:
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _send_html(self, html: str, status: int = 200) -> None:
+            raw = html.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _send_bytes(self, raw: bytes, content_type: str, status: int = 200) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "public, max-age=3600")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_json(self) -> Dict[str, Any]:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length <= 0:
+                return {}
+            body = self.rfile.read(length).decode("utf-8", errors="replace")
+            return json.loads(body) if body.strip() else {}
+
+        def do_GET(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            qs = urllib.parse.parse_qs(parsed.query)
+
+            if path in ("/", "/index.html"):
+                html = render_dashboard_html(service_meta=service_meta, ui_secret=ui_secret)
+                return self._send_html(html)
+
+            if path == "/favicon.svg":
+                return self._send_bytes(FAVICON_SVG.encode("utf-8"), "image/svg+xml; charset=utf-8")
+
+            if path == "/favicon.ico":
+                return self._send_bytes(FAVICON_ICO_BYTES, "image/x-icon")
+
+            if path == "/api/health":
+                return self._send_json(
+                    {
+                        "ok": True,
+                        "service": "agent-desk",
+                        "version": __version__,
+                        **service_meta,
+                    }
+                )
+
+            if path == "/api/state":
+                store.expire_stale_gates()
+                peers = store.list_peers()
+                tasks = store.list_tasks()
+                messages = store.list_messages(limit=int((qs.get("msg_limit") or ["80"])[0]))
+                leases = store.list_leases()
+                gates = store.list_gates()
+                workers = store.list_workers(limit=25)
+                discovered = discover_local_sessions(max_recent=16)
+                peers = auto_adopt_connected_peers(store, peers, tasks, messages, discovered)
+
+                total_sess_tokens = sum(
+                    int((s.get("tokens") or {}).get("total") or 0) for s in discovered
+                )
+                workspaces = (
+                    [p.get("cwd", "") for p in peers]
+                    + [t.get("workspace", "") for t in tasks]
+                    + [s.get("cwd", "") for s in discovered]
+                )
+                git_radar = detect_git_dirty_and_conflicts(workspaces, leases)
+                telemetry = store.compute_telemetry(session_tokens_total=total_sess_tokens)
+                activities = collect_agent_activities(peers, workers, discovered)
+                initiator_aliases = resolve_initiator_aliases(peers, tasks, discovered)
+                initiator_groups = build_initiator_groups(
+                    peers, tasks, messages, activities=activities, aliases=initiator_aliases
+                )
+                model_catalog = get_model_catalog(store.home_dir)
+                reusable_workers = list_reusable_workers(store)
+
+                return self._send_json(
+                    {
+                        "ok": True,
+                        "service": service_meta,
+                        "telemetry": telemetry,
+                        "model_catalog": model_catalog,
+                        "reusable_workers": reusable_workers,
+                        "peers": peers,
+                        "discovered_sessions": discovered,
+                        "agent_activities": activities,
+                        "initiator_aliases": initiator_aliases,
+                        "initiator_groups": initiator_groups,
+                        "tasks": tasks,
+                        "messages": messages,
+                        "leases": leases,
+                        "gates": gates,
+                        "workers": workers,
+                        "git_radar": git_radar,
+                    }
+                )
+
+            if path == "/api/session/inspect":
+                sid = (qs.get("session_id") or [""])[0]
+                vendor = (qs.get("vendor") or [""])[0]
+                pid = int((qs.get("pid") or ["0"])[0] or 0)
+                worker_id = (qs.get("worker_id") or [""])[0]
+
+                detail = inspect_session_detail(sid, vendor=vendor, pid=pid) if sid or pid else {}
+                if worker_id:
+                    w_matches = [w for w in store.list_workers(limit=80) if w["worker_id"] == worker_id]
+                    if w_matches:
+                        w = w_matches[0]
+                        detail["worker"] = w
+                        lp = Path(w["log_path"]) if w.get("log_path") else None
+                        ap = Path(w["artifact_path"]) if w.get("artifact_path") else None
+                        if lp and lp.exists():
+                            detail["worker_log"] = lp.read_text(encoding="utf-8", errors="replace")[-6000:]
+                        if ap and ap.exists():
+                            detail["final_response"] = ap.read_text(encoding="utf-8", errors="replace")[:5000]
+                        if w.get("pid"):
+                            from .inspector import read_proc_resources
+                            detail["resources"] = read_proc_resources(int(w["pid"]))
+                return self._send_json({"ok": True, "detail": detail})
+
+            if path == "/api/pointer":
+                ptr = (qs.get("ptr") or [""])[0]
+                ws = (qs.get("workspace") or [""])[0]
+                return self._send_json(read_pointer_preview(ptr, workspace=ws))
+
+            if path == "/api/models":
+                return self._send_json({"ok": True, **get_model_catalog(store.home_dir)})
+
+            if path == "/api/workers/reusable":
+                ws_q = (qs.get("workspace") or [""])[0]
+                v_q = (qs.get("vendor") or [""])[0]
+                return self._send_json(
+                    {"ok": True, "workers": list_reusable_workers(store, workspace=ws_q, vendor=v_q)}
+                )
+
+            if path == "/api/inbox":
+                peer_id = (qs.get("peer_id") or [""])[0]
+                mark = (qs.get("mark_read") or ["1"])[0] != "0"
+                if not peer_id:
+                    return self._send_json({"ok": False, "error": "peer_id required"}, 400)
+                store.renew_peer_leases(peer_id.lstrip("@"))
+                msgs = store.recv_unread(peer_id, mark_read=mark)
+                return self._send_json({"ok": True, "messages": msgs})
+
+            return self._send_json({"ok": False, "error": f"Unknown endpoint {path}"}, 404)
+
+        def do_POST(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            try:
+                body = self._read_json()
+            except Exception as exc:
+                return self._send_json({"ok": False, "error": f"Invalid JSON: {exc}"}, 400)
+
+            try:
+                if path == "/api/defaults":
+                    updated_defs = save_spawn_defaults(store.home_dir, body)
+                    return self._send_json({"ok": True, "defaults": updated_defs})
+
+                if path == "/api/peers/register":
+                    import re as _re
+                    clean_pid = _re.sub(r"[^a-zA-Z0-9_.-]+", "-", str(body["peer_id"]).lstrip("@")).strip("-") or "peer"
+                    peer = store.upsert_peer(
+                        peer_id=clean_pid,
+                        vendor=str(body.get("vendor") or "custom"),
+                        role=str(body.get("role") or "worker"),
+                        transport=str(body.get("transport") or "cli"),
+                        session_id=str(body.get("session_id") or ""),
+                        pid=int(body.get("pid") or 0),
+                        cwd=str(body.get("cwd") or ""),
+                        git_branch=str(body.get("git_branch") or ""),
+                        model=str(body.get("model") or ""),
+                        status=str(body.get("status") or "idle"),
+                        meta=body.get("meta") if isinstance(body.get("meta"), dict) else None,
+                    )
+                    return self._send_json({"ok": True, "peer": peer})
+
+                if path == "/api/messages/send":
+                    msg = store.send_message(
+                        from_peer=str(body.get("from_peer") or "peer").lstrip("@"),
+                        to_peer=str(body["to_peer"]),
+                        kind=str(body.get("kind") or "HANDOFF"),
+                        summary=str(body.get("summary") or ""),
+                        task_id=str(body.get("task_id") or "-"),
+                        ptr=str(body.get("ptr") or "-"),
+                        check_badge=str(body.get("check_badge") or "-"),
+                    )
+                    return self._send_json({"ok": True, "message": msg})
+
+                if path == "/api/tasks/create":
+                    task = store.create_task(
+                        kind=str(body.get("kind") or "research"),
+                        title=str(body["title"]),
+                        creator_peer=str(body.get("creator_peer") or "user"),
+                        assignee_peer=str(body.get("assignee_peer") or "").lstrip("@"),
+                        workspace=str(body.get("workspace") or ""),
+                        contract_ptr=str(body.get("contract_ptr") or ""),
+                        input_ptrs=body.get("input_ptrs") or [],
+                        check_cmd=str(body.get("check_cmd") or ""),
+                        priority=int(body.get("priority") or 2),
+                        leases=body.get("leases") or [],
+                    )
+                    return self._send_json({"ok": True, "task": task})
+
+                if path == "/api/tasks/done":
+                    tid = str(body["task_id"])
+                    t_cur = store.get_task(tid)
+                    if not t_cur:
+                        return self._send_json({"ok": False, "error": f"Task {tid} not found"}, 404)
+                    ws = str(body.get("workspace") or t_cur.get("workspace") or "")
+                    chk_cmd = str(body.get("check_cmd") or t_cur.get("check_cmd") or "")
+                    script_stats = collect_script_summary(ws, check_cmd=chk_cmd)
+                    updated = store.update_task(
+                        tid,
+                        status=str(body.get("status") or "done"),
+                        result_ptr=str(body.get("result_ptr") or t_cur.get("result_ptr") or ""),
+                        verdict=str(body.get("verdict") or ""),
+                        check_status=script_stats["check_status"] if chk_cmd else str(body.get("check_status") or "ok"),
+                        diff_stat=script_stats["diff_stat"],
+                        actor_peer=str(body.get("actor_peer") or t_cur.get("assignee_peer") or "peer"),
+                    )
+                    return self._send_json({"ok": True, "task": updated, "script_summary": script_stats})
+
+                if path == "/api/tasks/handoff":
+                    msg = store.handoff_task(
+                        task_id=str(body.get("task_id") or "-"),
+                        from_peer=str(body["from_peer"]).lstrip("@"),
+                        to_peer=str(body["to_peer"]),
+                        ptr=str(body.get("ptr") or "-"),
+                        summary=str(body.get("summary") or "handoff ready"),
+                        transfer_leases=bool(body.get("transfer_leases", True)),
+                    )
+                    return self._send_json({"ok": True, "message": msg})
+
+                if path == "/api/delegate":
+                    raw_caller = str(body.get("caller_peer") or "").lstrip("@")
+                    ws_req = str(body.get("workspace") or "")
+                    via_ui = bool(body.get("via_ui"))
+
+                    # Resolve source session even when delegation is triggered from the UI
+                    caller_peer = raw_caller
+                    if caller_peer in ("", "desk-ui", "user"):
+                        existing_peers = store.list_peers()
+                        ws_match = [
+                            p for p in existing_peers
+                            if p.get("transport") != "headless" and ws_req and p.get("cwd") == ws_req
+                        ]
+                        non_headless = [p for p in existing_peers if p.get("transport") != "headless"]
+                        if ws_match:
+                            caller_peer = ws_match[0]["peer_id"]
+                        elif non_headless:
+                            caller_peer = non_headless[0]["peer_id"]
+                        else:
+                            caller_peer = raw_caller or "user"
+
+                    caller_vendor = str(body.get("caller_vendor") or "")
+                    existing_caller = next(
+                        (p for p in store.list_peers() if p["peer_id"] == caller_peer),
+                        None,
+                    )
+                    if not caller_vendor and existing_caller:
+                        caller_vendor = existing_caller.get("vendor") or ""
+
+                    if (
+                        not via_ui
+                        and caller_peer not in ("", "user", "human", "desk-ui")
+                        and (existing_caller is None or existing_caller.get("transport") != "headless")
+                        and (body.get("caller_session_id") or existing_caller is None)
+                    ):
+                        store.upsert_peer(
+                            peer_id=caller_peer,
+                            vendor=caller_vendor or (existing_caller or {}).get("vendor") or "cli",
+                            role=str((existing_caller or {}).get("role") or "lead"),
+                            transport=str((existing_caller or {}).get("transport") or "cli"),
+                            session_id=str(
+                                body.get("caller_session_id")
+                                or (existing_caller or {}).get("session_id")
+                                or ""
+                            ),
+                            pid=int(body.get("caller_pid") or (existing_caller or {}).get("pid") or 0),
+                            cwd=ws_req or str((existing_caller or {}).get("cwd") or ""),
+                            git_branch=str(
+                                body.get("caller_git_branch")
+                                or (existing_caller or {}).get("git_branch")
+                                or ""
+                            ),
+                            model=str(
+                                body.get("caller_model")
+                                or (existing_caller or {}).get("model")
+                                or ""
+                            ),
+                            status="active",
+                        )
+
+                    reuse_ref = str(body.get("reuse_ref") or "").strip()
+                    reused_w = resolve_reusable_worker(store, reuse_ref or str(body.get("resume_session") or ""))
+                    target_vendor = str(body.get("to_vendor") or "auto")
+                    if target_vendor in ("auto", ""):
+                        target_vendor = reused_w["vendor"] if reused_w else pick_opposite_vendor(caller_vendor)
+                    target_peer_assign = str(body.get("target_peer") or "").lstrip("@")
+
+                    # Mode B: Assign task directly to an existing live peer inbox without spawning headless CLI
+                    if target_vendor == "peer" and target_peer_assign:
+                        task = store.create_task(
+                            kind=str(body.get("kind") or "code_review"),
+                            title=str(body["title"]),
+                            creator_peer=caller_peer,
+                            assignee_peer=target_peer_assign,
+                            workspace=ws_req,
+                            contract_ptr=str(body.get("contract_ptr") or ""),
+                            input_ptrs=body.get("input_ptrs") or [],
+                            check_cmd=str(body.get("check_cmd") or ""),
+                            leases=body.get("leases") or [],
+                            emit_dispatch_msg=True,
+                        )
+                        return self._send_json({"ok": True, "task": task, "mode": "peer_inbox"})
+
+                    del_meta = {
+                        "to_vendor": target_vendor,
+                        "model": str(body.get("model") or ""),
+                        "effort": str(body.get("effort") or ""),
+                        "resume_session": str(body.get("resume_session") or ""),
+                        "reuse_ref": reuse_ref,
+                        "readonly": body.get("readonly"),
+                        "perm_mode": str(body.get("perm_mode") or ""),
+                        "allow_cmds": body.get("allow_cmds") or "",
+                        "notes": str(body.get("notes") or ""),
+                        "custom_cmd": str(body.get("custom_cmd") or ""),
+                    }
+                    task = store.create_task(
+                        kind=str(body.get("kind") or "hole_hunt"),
+                        title=str(body["title"]),
+                        creator_peer=caller_peer,
+                        assignee_peer="",
+                        workspace=str(body.get("workspace") or ""),
+                        contract_ptr=str(body.get("contract_ptr") or ""),
+                        input_ptrs=body.get("input_ptrs") or [],
+                        check_cmd=str(body.get("check_cmd") or ""),
+                        leases=body.get("leases") or [],
+                        emit_dispatch_msg=False,
+                        meta=del_meta,
+                    )
+                    worker, spec_path = prepare_worker_spec(
+                        store,
+                        task=task,
+                        vendor=target_vendor,
+                        caller_peer=caller_peer,
+                        model=del_meta["model"],
+                        effort=del_meta["effort"],
+                        resume_session=del_meta["resume_session"],
+                        reuse_ref=reuse_ref,
+                        readonly=del_meta["readonly"],
+                        extra_instructions=del_meta["notes"],
+                        custom_cmd=del_meta["custom_cmd"],
+                        perm_mode=del_meta["perm_mode"],
+                        allow_cmds=del_meta["allow_cmds"],
+                    )
+                    # Emit explicit DISPATCH creation event attributed to the source session!
+                    in_ptrs = body.get("input_ptrs") or []
+                    first_ptr = str(body.get("contract_ptr") or (in_ptrs[0] if in_ptrs else "-")) or "-"
+                    chk_tag = f"{task['kind']}:reuse" if reused_w else (f"{task['kind']}:ui" if via_ui else task["kind"])
+                    dispatch_verb = f"Reused @{worker['peer_id']}" if reused_w else f"Spawned {worker['vendor']}"
+                    store.send_message(
+                        from_peer=caller_peer,
+                        to_peer=worker["peer_id"],
+                        kind="DISPATCH",
+                        task_id=task["task_id"],
+                        ptr=first_ptr,
+                        check_badge=chk_tag,
+                        summary=f"{dispatch_verb} ({del_meta['model'] or 'default'}): {task['title']}",
+                    )
+                    if not body.get("defer_launch"):
+                        launch_detached_supervisor(spec_path, store.home_dir, worker["peer_id"])
+                    return self._send_json(
+                        {"ok": True, "task": task, "worker": worker, "spec_path": str(spec_path)}
+                    )
+
+                if path == "/api/tasks/retry":
+                    tid = str(body["task_id"])
+                    task = store.get_task(tid)
+                    if not task:
+                        return self._send_json({"ok": False, "error": f"Task {tid} not found"}, 404)
+                    tmeta = json.loads(task.get("meta_json") or "{}")
+                    prev_workers = [w for w in store.list_workers(limit=80) if w["task_id"] == tid]
+                    prev_w = prev_workers[0] if prev_workers else {}
+                    vendor = str(body.get("to_vendor") or tmeta.get("to_vendor") or prev_w.get("vendor") or "agy")
+                    notes = str(body.get("notes") or tmeta.get("notes") or "")
+                    if not notes and prev_w.get("cmd_json"):
+                        # Recover Focus notes from legacy task worker prompt if present
+                        for arg in json.loads(prev_w["cmd_json"]):
+                            if "Focus notes: " in str(arg):
+                                notes = str(arg).split("Focus notes: ", 1)[1].split("\nOutput format rules:", 1)[0].strip()
+                                break
+                    # Do not reuse a session_ref from a failed/denied turn unless explicitly requested
+                    was_bad = task.get("status") in ("failed", "blocked") or "jetski: no output" in str(task.get("verdict") or "")
+                    resume_sid = str(
+                        body.get("resume_session")
+                        or tmeta.get("resume_session")
+                        or ("" if was_bad else prev_w.get("session_ref") or "")
+                    )
+                    retry_caller = str(body.get("caller_peer") or task.get("creator_peer") or "user").lstrip("@")
+                    aliases = resolve_initiator_aliases(
+                        store.list_peers(), [task], discover_local_sessions(max_recent=12)
+                    )
+                    retry_caller = aliases.get(retry_caller, retry_caller)
+                    retry_perm_mode = str(body.get("perm_mode") or tmeta.get("perm_mode") or "")
+                    retry_allow_cmds = body.get("allow_cmds") if body.get("allow_cmds") is not None else (tmeta.get("allow_cmds") or "")
+                    worker, spec_path = prepare_worker_spec(
+                        store,
+                        task=task,
+                        vendor=vendor,
+                        caller_peer=retry_caller,
+                        model=str(body.get("model") or tmeta.get("model") or ""),
+                        effort=str(body.get("effort") or tmeta.get("effort") or ""),
+                        resume_session=resume_sid,
+                        readonly=tmeta.get("readonly"),
+                        extra_instructions=notes,
+                        custom_cmd=str(tmeta.get("custom_cmd") or ""),
+                        perm_mode=retry_perm_mode,
+                        allow_cmds=retry_allow_cmds,
+                    )
+                    t_ptrs = json.loads(task.get("input_ptrs_json") or "[]")
+                    store.send_message(
+                        from_peer=retry_caller,
+                        to_peer=worker["peer_id"],
+                        kind="DISPATCH",
+                        task_id=tid,
+                        ptr=str(task.get("contract_ptr") or (t_ptrs[0] if t_ptrs else "-")) or "-",
+                        check_badge="retry",
+                        summary=f"Retried {tid} on {worker['vendor']}: {task['title']}",
+                    )
+                    if not body.get("defer_launch"):
+                        launch_detached_supervisor(spec_path, store.home_dir, worker["peer_id"])
+                    return self._send_json(
+                        {"ok": True, "task": task, "worker": worker, "spec_path": str(spec_path)}
+                    )
+
+                if path == "/api/workers/stop":
+                    w = stop_worker(store, str(body["worker_id"]))
+                    return self._send_json({"ok": True, "worker": w})
+
+                if path == "/api/leases/acquire":
+                    ok, rec = store.acquire_lease(
+                        path_pattern=str(body["path_pattern"]),
+                        workspace=str(body.get("workspace") or ""),
+                        owner_peer=str(body["owner_peer"]).lstrip("@"),
+                        task_id=str(body.get("task_id") or "-"),
+                        mode=str(body.get("mode") or "exclusive"),
+                        ttl_s=int(body.get("ttl_s") or 300),
+                    )
+                    return self._send_json({"ok": ok, "lease": rec}, 200 if ok else 409)
+
+                if path == "/api/leases/release":
+                    n = store.release_leases(
+                        owner_peer=body.get("owner_peer"),
+                        task_id=body.get("task_id"),
+                        lease_id=int(body["lease_id"]) if body.get("lease_id") is not None else None,
+                    )
+                    return self._send_json({"ok": True, "released": n})
+
+                if path == "/api/gates/ask":
+                    gate = store.create_gate(
+                        peer_id=str(body["peer_id"]).lstrip("@"),
+                        question=str(body["question"]),
+                        task_id=str(body.get("task_id") or "-"),
+                        options=body.get("options") or [],
+                        context_ptr=str(body.get("context_ptr") or "-"),
+                        timeout_s=int(body.get("timeout_s") or 600),
+                    )
+                    return self._send_json({"ok": True, "gate": gate})
+
+                if path == "/api/gates/resolve":
+                    # Enforce ModStage rule: agents cannot self-approve human gates without ui_secret!
+                    provided_sec = self.headers.get("X-Desk-Human-Token") or str(body.get("ui_secret") or "")
+                    if not secrets.compare_digest(provided_sec, ui_secret):
+                        return self._send_json(
+                            {
+                                "ok": False,
+                                "error": "ERR_HUMAN_ONLY: Agents cannot self-approve needs_user gates. Resolve from the Agent Desk UI or `desk gate-resolve --human`.",
+                            },
+                            403,
+                        )
+                    gate = store.resolve_gate(
+                        gate_id=int(body["gate_id"]),
+                        decision=str(body["decision"]),
+                        decided_by=str(body.get("decided_by") or "human"),
+                    )
+                    return self._send_json({"ok": True, "gate": gate})
+
+                return self._send_json({"ok": False, "error": f"Unknown POST {path}"}, 404)
+            except ProtocolError as pexc:
+                return self._send_json({"ok": False, "error": str(pexc)}, 422)
+            except KeyError as kexc:
+                return self._send_json({"ok": False, "error": f"Missing or unknown key: {kexc}"}, 400)
+            except Exception as exc:
+                return self._send_json({"ok": False, "error": str(exc)}, 500)
+
+    return DeskRequestHandler
+
+
+def run_daemon(home_dir: Optional[Path] = None, preferred_port: int = DEFAULT_BASE_PORT) -> None:
+    hdir = home_dir or get_home_dir()
+    flock_path = hdir / "daemon.flock"
+    flock_fd = os.open(str(flock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(flock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        # Another daemon instance already holds the live flock
+        return
+
+    store = DeskStore(hdir)
+    ui_secret = _get_or_create_ui_secret(hdir)
+    service_meta: Dict[str, Any] = {
+        "pid": os.getpid(),
+        "host": "127.0.0.1",
+        "port": 0,
+        "url": "",
+        "started_at": time.time(),
+        "home_dir": str(hdir),
+    }
+    handler_cls = build_handler(store, service_meta, ui_secret)
+    httpd, actual_port = _bind_available_server("127.0.0.1", preferred_port, handler_cls)
+    service_meta["port"] = actual_port
+    service_meta["url"] = f"http://127.0.0.1:{actual_port}"
+
+    tmp_sf = hdir / "service.json.tmp"
+    fin_sf = hdir / "service.json"
+    tmp_sf.write_text(json.dumps(service_meta, indent=2), encoding="utf-8")
+    os.replace(str(tmp_sf), str(fin_sf))
+
+    # Background fail-closed gate sweeper
+    def _sweeper() -> None:
+        while True:
+            time.sleep(15.0)
+            try:
+                store.expire_stale_gates()
+            except Exception:
+                pass
+
+    threading.Thread(target=_sweeper, name="desk-sweeper", daemon=True).start()
+
+    try:
+        httpd.serve_forever()
+    finally:
+        try:
+            if fin_sf.exists():
+                fin_sf.unlink()
+        except OSError:
+            pass
+
+
+def main() -> None:
+    import argparse
+
+    ap = argparse.ArgumentParser(description="Agent Desk local service daemon")
+    ap.add_argument("--port", type=int, default=int(os.environ.get("AGENT_DESK_PORT") or DEFAULT_BASE_PORT))
+    ap.add_argument("--home", default="")
+    args = ap.parse_args()
+    run_daemon(home_dir=get_home_dir(args.home) if args.home else None, preferred_port=args.port)
+
+
+if __name__ == "__main__":
+    main()
