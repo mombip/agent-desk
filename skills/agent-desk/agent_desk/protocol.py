@@ -16,6 +16,7 @@ TARGET_MAX_TOKENS = 40
 
 VALID_KINDS = {
     "DISPATCH",    # Sync point 1: assign task / review / research
+    "PROMPT",      # Human user prompt sent directly to an agent
     "CONTRACT",    # Sync point 2a: pin or update shared contract/spec
     "NEEDS_USER",  # Sync point 2b: human decision gate
     "BLOCKED",     # Sync point 2c: hard block on lease/conflict/zero-progress dependency
@@ -23,6 +24,7 @@ VALID_KINDS = {
     "NEED_DATA",   # Sync point 2e: worker asks initiator to prepare extra files/diffs/context
     "VERDICT",     # Sync point 3a: critique / review / hole-hunt conclusion
     "DONE",        # Sync point 3b: task finished with pointer + diff/test stat
+    "RESPONSE",    # Agent response back to a human user prompt
     "QUESTION",    # Batched numbered question(s)
     "ANSWER",      # Direct answer to QUESTION, NEED_DATA, or NEEDS_USER
     "HANDOFF",     # Explicit artifact pointer handoff
@@ -30,6 +32,7 @@ VALID_KINDS = {
 
 STATE_CHANGE_KINDS = {
     "DISPATCH",
+    "PROMPT",
     "CONTRACT",
     "NEEDS_USER",
     "BLOCKED",
@@ -37,6 +40,7 @@ STATE_CHANGE_KINDS = {
     "NEED_DATA",
     "VERDICT",
     "DONE",
+    "RESPONSE",
     "HANDOFF",
 }
 
@@ -70,12 +74,14 @@ PLEASANTRY_PREFIXES = [
 def _compact_ptr(ptr: str) -> str:
     if not ptr or ptr == "-":
         return "-"
-    home = os.path.expanduser("~")
+    home = os.path.expanduser("~").rstrip("/\\")
+    home_posix = home.replace("\\", "/")
     parts = []
     for item in ptr.split(","):
         s = item.strip()
-        if home and s.startswith(home + "/"):
-            s = "~" + s[len(home) :]
+        s_posix = s.replace("\\", "/")
+        if home_posix and s_posix.startswith(home_posix + "/"):
+            s = "~" + s_posix[len(home_posix) :]
         parts.append(s)
     return ",".join(parts)
 
@@ -132,13 +138,14 @@ def pack_message(
 
     raw_text = (summary or "").strip()
     raw_chars = len(raw_text)
+    is_human_turn = norm_kind in ("PROMPT", "RESPONSE") or sender.lstrip("@") in ("user", "human")
 
-    if EMPTY_ACK_PATTERNS.match(raw_text) and ptr in ("", "-"):
+    if not is_human_turn and EMPTY_ACK_PATTERNS.match(raw_text) and ptr in ("", "-"):
         raise ProtocolError(
             "ERR_EMPTY_ACK: Empty acknowledgements waste tokens. Only emit messages on state changes."
         )
 
-    cleaned = strip_pleasantries(raw_text)
+    cleaned = " ".join(raw_text.split()) if is_human_turn else strip_pleasantries(raw_text)
     if not cleaned and ptr not in ("", "-"):
         cleaned = "see ptr"
     elif not cleaned:
@@ -198,7 +205,7 @@ def pack_message(
         task_id=task_ref,
         ptr=final_ptr,
         check_badge=chk_ref,
-        summary=short_msg,
+        summary=cleaned[:MAX_INLINE_MSG_CHARS],
         wire_text=wire,
         raw_chars=raw_chars,
         wire_chars=len(wire),

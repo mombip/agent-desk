@@ -21,8 +21,9 @@ Lightweight, zero-dependency multi-agent session coordinator, cross-model review
   - Fail-closed timeout + `0600 ~/.agent-desk/ui.secret` verification so agents cannot self-approve human gates.
 - **Obsidian / JetBrains Darcula-Darker style inspired Monitor UI (`Workbench`, `Flowchart`, `Sequence`, `Split`)**:
   - Persistent multi-level `Agent Relations` initiator tree with folding, resizable panes, and docked bottom inspector (`Final Response & Transcript`, `Commands & Tools`, `Background & Stream Log`, `Resources & Files`, `Communications`, `Pointer / Artifact`).
-  - **Interactive Flowchart**: Unlimited 2D canvas panning & cursor-centered `Ctrl+Scroll` zoom, free node/group dragging & corner resizing, detachable initiator lanes, `Aggregate lines` bundling with full communication drill-down, and top **Timeline** axis with event marks and live-following `From` / `To` sliders.
-  - **Group Sequence Diagram**: Initiators sorted on the left by first message time, interactive lifeline drag reordering, and activation bars.
+  - **Direct User Prompt Input in Transcript Window**: Send messages directly from the user to any agent (`Auto`, `Run CLI Turn (--resume)`, or `Live Inbox (Hook)`, human-verified via `ui.secret` / `desk prompt --human`), with live response streaming into the transcript.
+  - **Interactive Flowchart**: Unlimited 2D canvas panning & cursor-centered `Ctrl+Scroll` zoom, free node/group dragging & corner resizing, detachable initiator lanes, dedicated **`⌨ USER INPUT`** node with separate directed **`PROMPT`** (message) & **`RESPONSE`** edges, `Aggregate lines` bundling with full communication drill-down, and top **Timeline** axis with event marks and live-following `From` / `To` sliders.
+  - **Group Sequence Diagram**: **`⌨ USER INPUT (@user)`** lifeline on the far left alongside group initiators, interactive lifeline drag reordering, `PROMPT` / return `RESPONSE` arrows, and activation bars.
 
 ## Quick Install & Verify
 

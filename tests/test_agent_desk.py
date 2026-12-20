@@ -996,6 +996,284 @@ console.log(JSON.stringify({
             self.assertTrue(out["hasCrossRefLeaf"])
             self.assertFalse(out["hasSeparateClusterHead"])
 
+    def test_15_transcript_user_prompt_api_cli_and_hook_delivery(self) -> None:
+        from agent_desk.inspector import extract_artifact_section
+        from agent_desk.server import local_http_json
+
+        # 1. Protocol: human PROMPT allows short replies like "Yes" (while peer messages still reject empty acks)
+        art_dir = self.home / "artifacts"
+        short_human = pack_message(kind="PROMPT", summary="Yes", sender="user", artifacts_dir=art_dir)
+        self.assertEqual(short_human.kind, "PROMPT")
+        self.assertIn("KIND:PROMPT", short_human.wire_text)
+        with self.assertRaises(ProtocolError):
+            pack_message(kind="HANDOFF", summary="Yes", sender="cl-peer", artifacts_dir=art_dir)
+
+        long_prompt = "Please inspect these 5 invariants:\n" + "\n".join(f"- Invariant {i}: mutex order" for i in range(1, 8))
+        spilled_prompt = pack_message(kind="PROMPT", summary=long_prompt, sender="user", artifacts_dir=art_dir)
+        self.assertIsNotNone(spilled_prompt.spilled_path)
+        self.assertLessEqual(spilled_prompt.tokens, 40)
+        self.assertIn("Invariant 7: mutex order", extract_artifact_section(spilled_prompt.ptr, "User Prompt"))
+
+        # 2. Boot daemon & verify human token auth guard on /api/session/prompt
+        info = ensure_service(self.home, preferred_port=18865)
+        url = info["url"]
+        unauth = local_http_json(
+            url,
+            "POST",
+            "/api/session/prompt",
+            payload={"peer_id": "py-agent", "prompt": "Spoofed prompt"},
+        )
+        self.assertFalse(unauth.get("ok"))
+        self.assertIn("ERR_HUMAN_ONLY", str(unauth.get("error")))
+
+        # 3. End-to-end CLI user prompt turn (`desk prompt --wait --human`) -> PROMPT + RESPONSE + transcript inspect
+        prm_res = subprocess.run(
+            [
+                sys.executable,
+                str(DESK_PY),
+                "--home",
+                str(self.home),
+                "prompt",
+                "--to",
+                "@py-agent",
+                "--vendor",
+                "custom",
+                "--custom-cmd",
+                "@python print('SQLite WAL prevents reader/writer blocking.')",
+                "--msg",
+                "Yes, explain why WAL mode helps concurrency",
+                "--wait",
+                "--human",
+            ],
+            capture_output=True,
+            text=True,
+            env=self.env,
+            check=True,
+        )
+        self.assertIn("SQLite WAL prevents reader/writer blocking.", prm_res.stdout)
+
+        st = local_http_json(url, "GET", "/api/state?msg_limit=20")
+        msgs = st.get("messages") or []
+        prompt_msgs = [m for m in msgs if m["kind"] == "PROMPT" and m["from_peer"] == "user" and m["to_peer"] == "py-agent"]
+        resp_msgs = [m for m in msgs if m["kind"] == "RESPONSE" and m["from_peer"] == "py-agent" and m["to_peer"] == "user"]
+        self.assertEqual(len(prompt_msgs), 1)
+        self.assertEqual(len(resp_msgs), 1)
+        self.assertIn("SQLite WAL prevents reader/writer blocking.", resp_msgs[0]["summary"])
+
+        insp = local_http_json(url, "GET", "/api/session/inspect?peer_id=py-agent")
+        self.assertTrue(insp.get("ok"))
+        det = insp["detail"]
+        self.assertIn("SQLite WAL prevents reader/writer blocking.", det["final_response"])
+        roles_and_texts = [(t["role"], t["text"]) for t in det["recent_turns"]]
+        self.assertTrue(any(r == "user" and "WAL mode helps concurrency" in txt for r, txt in roles_and_texts))
+        self.assertTrue(any(r == "assistant" and "SQLite WAL prevents reader/writer blocking." in txt for r, txt in roles_and_texts))
+
+        # 4. Live Inbox delivery + adopted session alias resolution in `hook-check` + task auto-completion on RESPONSE
+        local_http_json(
+            url,
+            "POST",
+            "/api/peers/register",
+            payload={
+                "peer_id": "ag-live",
+                "vendor": "antigravity",
+                "role": "lead",
+                "transport": "cli",
+                "session_id": "43393f9a-desktop-1111",
+                "status": "active",
+            },
+        )
+        sec = (self.home / "ui.secret").read_text(encoding="utf-8").strip()
+        inb_prm = local_http_json(
+            url,
+            "POST",
+            "/api/session/prompt",
+            payload={
+                "peer_id": "ag-live",
+                "session_id": "43393f9a-desktop-1111",
+                "vendor": "antigravity",
+                "delivery_mode": "inbox",
+                "prompt": "Check audio buffer size in midi.rs",
+            },
+            headers={"X-Desk-Human-Token": sec},
+        )
+        self.assertTrue(inb_prm.get("ok"))
+        self.assertEqual(inb_prm["delivery"], "inbox")
+        inb_tid = inb_prm["task"]["task_id"]
+
+        hook_payload = json.dumps(
+            {"conversationId": "43393f9a-desktop-1111", "hookEventName": "PreInvocation", "invocationNum": 0}
+        )
+        hk = subprocess.run(
+            [sys.executable, str(DESK_PY), "--home", str(self.home), "hook-check"],
+            input=hook_payload,
+            capture_output=True,
+            text=True,
+            env=self.env,
+            check=True,
+        )
+        hk_out = json.loads(hk.stdout)
+        self.assertIn("injectSteps", hk_out)
+        hk_str = json.dumps(hk_out)
+        self.assertIn("AGENT-DESK USER PROMPT for @ag-live", hk_str)
+        self.assertIn("Check audio buffer size in midi.rs", hk_str)
+        self.assertIn("--kind RESPONSE", hk_str)
+
+        # Agent replies via `desk send --as ag-live --to @user --kind RESPONSE` -> completes prompt task
+        subprocess.run(
+            [
+                sys.executable,
+                str(DESK_PY),
+                "--home",
+                str(self.home),
+                "send",
+                "--as",
+                "ag-live",
+                "--to",
+                "@user",
+                "--kind",
+                "RESPONSE",
+                "--msg",
+                "Buffer size is 256 samples in midi.rs:88",
+            ],
+            capture_output=True,
+            text=True,
+            env=self.env,
+            check=True,
+        )
+        st2 = local_http_json(url, "GET", "/api/state?msg_limit=20")
+        done_t = [t for t in st2["tasks"] if t["task_id"] == inb_tid][0]
+        self.assertEqual(done_t["status"], "done")
+        self.assertIn("256 samples", done_t["verdict"])
+
+    def test_16_transcript_prompt_ui_and_graph_user_node_message_response(self) -> None:
+        html = render_dashboard_html({"port": 8795, "pid": 1234}, "test-secret-token")
+        self.assertIn('id="smPromptBar"', html)
+        self.assertIn('id="smPromptInput"', html)
+        self.assertIn("submitTranscriptPrompt", html)
+        self.assertIn("openUserInputInspector", html)
+
+        import shutil
+        node_bin = shutil.which("node")
+        if node_bin:
+            script_body = html.split("<script>", 1)[1].rsplit("</script>", 1)[0]
+            harness = (
+                "const els = {};\n"
+                "const calls = [];\n"
+                "function mkClassList() {\n"
+                "  const s = new Set();\n"
+                "  return { add:(c)=>s.add(c), remove:(c)=>s.delete(c), toggle:(c,f)=>{ if(f===undefined){s.has(c)?s.delete(c):s.add(c);} else {f?s.add(c):s.delete(c);} }, contains:(c)=>s.has(c) };\n"
+                "}\n"
+                "function mkEl(id) { return {id, addEventListener:()=>{}, style:{}, classList:mkClassList(), setAttribute:()=>{}, getAttribute:()=>'', querySelectorAll:()=>[], focus:()=>{}, innerHTML:'', textContent:'', value: id==='smPromptMode'?'auto':(id==='smPromptPerm'?'default':''), clientWidth:840, scrollHeight:32}; }\n"
+                "global.window = {addEventListener:()=>{}, innerHeight:900};\n"
+                "global.document = {addEventListener:()=>{}, querySelectorAll:()=>[], getElementById:(id)=>(els[id]||(els[id]=mkEl(id))), documentElement:{style:{setProperty:()=>{},getPropertyValue:()=>''}}, body:{style:{}}};\n"
+                "global.fetch = (u, opts) => {\n"
+                "  calls.push({u, opts});\n"
+                "  if (String(u).startsWith('/api/session/inspect')) {\n"
+                "    return Promise.resolve({json:()=>Promise.resolve({ok:true, detail:{peer_id:'cl-api', vendor:'claude', recommended_delivery:'cli', is_running:false, final_response:'WAL answer ready', recent_turns:[{role:'user', text:'Explain WAL', via_desk:true}, {role:'assistant', text:'WAL answer ready', kind:'RESPONSE', via_desk:true}]}})});\n"
+                "  }\n"
+                "  if (u === '/api/session/prompt') {\n"
+                "    return Promise.resolve({json:()=>Promise.resolve({ok:true, delivery:'cli', peer_id:'cl-api', task:{task_id:'T-010'}})});\n"
+                "  }\n"
+                "  return Promise.resolve({json:()=>Promise.resolve({ok:false})});\n"
+                "};\n"
+                "global.setInterval = () => 0;\n"
+                + script_body
+                + """
+(async () => {
+  const now = Date.now() / 1000;
+  STATE = {
+    initiator_aliases: {},
+    peers: [
+      {peer_id:'cl-api', vendor:'claude', role:'lead', transport:'cli', session_id:'sess-1', cwd:'/ws/a', status:'idle', last_seen_at: now - 30}
+    ],
+    tasks: [
+      {task_id:'T-001', kind:'research', title:'First question', creator_peer:'user', assignee_peer:'cl-api', status:'done', created_at: now - 120, updated_at: now - 100},
+      {task_id:'T-002', kind:'research', title:'Second question', creator_peer:'user', assignee_peer:'cl-api', status:'done', created_at: now - 60, updated_at: now - 40}
+    ],
+    workers: [],
+    gates: [],
+    leases: [],
+    agent_activities: {},
+    messages: [
+      {msg_id:4, task_id:'T-002', from_peer:'cl-api', to_peer:'user', kind:'RESPONSE', summary:'Second response text', wire_text:'KIND:RESPONSE | MSG:Second response text', est_tokens:14, created_at: now - 40},
+      {msg_id:3, task_id:'T-002', from_peer:'user', to_peer:'cl-api', kind:'PROMPT', summary:'Second prompt text', wire_text:'KIND:PROMPT | MSG:Second prompt text', est_tokens:10, created_at: now - 60},
+      {msg_id:2, task_id:'T-001', from_peer:'cl-api', to_peer:'user', kind:'RESPONSE', summary:'First response text', wire_text:'KIND:RESPONSE | MSG:First response text', est_tokens:12, created_at: now - 100},
+      {msg_id:1, task_id:'T-001', from_peer:'user', to_peer:'cl-api', kind:'PROMPT', summary:'First prompt text', wire_text:'KIND:PROMPT | MSG:First prompt text', est_tokens:9, created_at: now - 120}
+    ]
+  };
+
+  // 1. Flowchart renders USER INPUT node AND two separate directed edges (prompts -> cl-api, responses -> user) even when Aggregate is ON
+  FLOW_AGGREGATE_EDGES = true;
+  VIEW_MODE = 'flowchart';
+  renderFlowchartAndSequence(STATE);
+  const flowSvg = document.getElementById('flowSvgContainer').innerHTML;
+  const hasUserNode = LAST_FLOW_NODE_MAP.has('user') && flowSvg.includes('USER INPUT');
+  const edgeKeys = Array.from(LAST_FLOW_EDGE_MAP.keys());
+  const fwdEdge = Array.from(LAST_FLOW_EDGE_MAP.values()).find(e => e.from === 'user' && e.to === 'cl-api');
+  const revEdge = Array.from(LAST_FLOW_EDGE_MAP.values()).find(e => e.from === 'cl-api' && e.to === 'user');
+
+  // 2. Sequence Diagram places USER INPUT (@user) on far left (column 0) with PROMPT + return RESPONSE arrows
+  VIEW_MODE = 'sequence';
+  renderSequenceDiagram(STATE);
+  const seqSvg = document.getElementById('seqDiagramSvgContainer').innerHTML;
+  const seqActors = LAST_SEQ_RENDER_META.orderedActors;
+
+  // 3. Opening agent transcript shows prompt input bar and submits prompt to /api/session/prompt
+  await openSessionModal('sess-1', 'claude', 0, '', '@cl-api', 'cl-api', '/ws/a');
+  const barVisibleOnTranscript = document.getElementById('smPromptBar').classList.contains('visible');
+  const targetLabel = document.getElementById('smPromptTargetLbl').textContent;
+  document.getElementById('smPromptInput').value = 'Follow-up prompt from transcript';
+  await submitTranscriptPrompt({preventDefault:()=>{}});
+  const promptPost = calls.find(c => c.u === '/api/session/prompt');
+  const inputCleared = document.getElementById('smPromptInput').value === '';
+
+  // 4. Clicking USER INPUT node opens User Prompts & Responses inspector
+  openUserInputInspector();
+  const barHiddenOnUserInspector = !document.getElementById('smPromptBar').classList.contains('visible');
+  const dockBodyAfterUserClick = document.getElementById('smBody').innerHTML;
+
+  console.log(JSON.stringify({
+    hasUserNode,
+    edgeKeys,
+    hasFwdPromptEdge: Boolean(fwdEdge && fwdEdge.count === 2 && fwdEdge.label.includes('2 prompts')),
+    hasRevRespEdge: Boolean(revEdge && revEdge.count === 2 && revEdge.label.includes('2 responses') && revEdge.dashed),
+    flowHasGoldPrompt: flowSvg.includes('#e0af68'),
+    flowHasGreenResp: flowSvg.includes('#54a362'),
+    seqActors,
+    seqHasUserInput: seqSvg.includes('USER INPUT (@user)') && seqSvg.includes('PROMPT') && seqSvg.includes('RESPONSE'),
+    barVisibleOnTranscript,
+    targetLabel,
+    postedPromptBody: promptPost ? JSON.parse(promptPost.opts.body) : null,
+    postedToken: promptPost ? promptPost.opts.headers['X-Desk-Human-Token'] : '',
+    inputCleared,
+    barHiddenOnUserInspector,
+    userInspectorHasPromptBtn: dockBodyAfterUserClick.includes('Prompt @cl-api')
+  }));
+})();
+"""
+            )
+            js_file = self.home / "user_prompt_graph_harness.js"
+            js_file.write_text(harness, encoding="utf-8")
+            run = subprocess.run([node_bin, str(js_file)], capture_output=True, text=True, check=True)
+            out = json.loads(run.stdout.strip().splitlines()[-1])
+
+            self.assertTrue(out["hasUserNode"])
+            self.assertTrue(out["hasFwdPromptEdge"])
+            self.assertTrue(out["hasRevRespEdge"])
+            self.assertTrue(out["flowHasGoldPrompt"])
+            self.assertTrue(out["flowHasGreenResp"])
+            self.assertEqual(out["seqActors"][0], "user")
+            self.assertEqual(out["seqActors"][1], "cl-api")
+            self.assertTrue(out["seqHasUserInput"])
+            self.assertTrue(out["barVisibleOnTranscript"])
+            self.assertEqual(out["targetLabel"], "@cl-api")
+            self.assertEqual(out["postedToken"], "test-secret-token")
+            self.assertEqual(out["postedPromptBody"]["prompt"], "Follow-up prompt from transcript")
+            self.assertEqual(out["postedPromptBody"]["peer_id"], "cl-api")
+            self.assertTrue(out["inputCleared"])
+            self.assertTrue(out["barHiddenOnUserInspector"])
+            self.assertTrue(out["userInspectorHasPromptBtn"])
+
 
 if __name__ == "__main__":
     unittest.main()

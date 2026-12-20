@@ -629,7 +629,8 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     background: var(--bg-panel); border: 1px solid var(--border);
     border-left: 2px solid #3c4352; border-radius: 4px; padding: 6px 8px; font-size: 12px;
   }
-  .msg-item.kind-VERDICT, .msg-item.kind-DONE { border-left-color: var(--green); }
+  .msg-item.kind-VERDICT, .msg-item.kind-DONE, .msg-item.kind-RESPONSE, .msg-item.kind-ANSWER { border-left-color: var(--green); }
+  .msg-item.kind-PROMPT { border-left-color: #e0af68; }
   .msg-item.kind-NEEDS_USER, .msg-item.kind-QUESTION, .msg-item.kind-NEED_DATA { border-left-color: var(--amber); }
   .msg-item.kind-BLOCKED, .msg-item.kind-ERROR { border-left-color: var(--red); }
   .msg-item.kind-DISPATCH { border-left-color: #6292d9; }
@@ -637,6 +638,33 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     font-family: var(--mono); font-size: 11px; color: var(--fg-bright);
     word-break: break-word; line-height: 1.45; margin-top: 4px;
   }
+
+  /* Transcript Window User Prompt Input Area */
+  .transcript-prompt-bar {
+    display: none; flex-direction: column; gap: 5px; flex-shrink: 0;
+    padding: 7px 12px 9px 12px; background: var(--bg-header);
+    border-top: 1px solid var(--border-strong);
+  }
+  .transcript-prompt-bar.visible { display: flex; }
+  .prompt-meta-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    font-family: var(--mono); font-size: 10.8px; color: var(--fg-muted);
+  }
+  .prompt-input-row {
+    display: flex; align-items: flex-end; gap: 6px;
+  }
+  .prompt-textarea {
+    flex: 1; min-height: 30px; max-height: 108px; resize: vertical;
+    background: var(--bg-input); border: 1px solid var(--border-strong);
+    border-radius: 4px; padding: 6px 9px; color: #d5d9e2; outline: none;
+    font-family: var(--sans); font-size: 12.2px; line-height: 1.4;
+  }
+  .prompt-textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 1px rgba(47, 101, 202, 0.28); }
+  .badge-user {
+    background: rgba(224, 175, 104, 0.14); color: #e6bd7f; border-color: rgba(224, 175, 104, 0.34); font-weight: 600;
+  }
+  .turn-row.user-desk { border-left: 2.5px solid #e0af68; background: #16181e; }
+  .turn-row.assistant-desk { border-left: 2.5px solid #54a362; background: #141818; }
 
   /* Composer */
   .composer {
@@ -869,8 +897,9 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
                 <summary class="btn btn-xs" title="Color legend &amp; canvas controls">?</summary>
                 <div class="pop-panel align-left" style="min-width:255px">
                   <div style="font-weight:700;color:var(--fg-bright)">Edge Colors</div>
+                  <div><span style="color:#e0af68">&#9644;&#9656;</span> PROMPT (user input &rarr; agent)</div>
                   <div><span style="color:#6292d9">&#9644;&#9656;</span> DISPATCH (task / request)</div>
-                  <div><span style="color:#54a362">&#9644;&#9656;</span> VERDICT / DONE / ANSWER</div>
+                  <div><span style="color:#54a362">&#9644;&#9656;</span> RESPONSE / VERDICT / DONE / ANSWER</div>
                   <div><span style="color:#dd953e">&#9644;&#9656;</span> NEED_DATA / NEEDS_USER / QUESTION</div>
                   <div><span style="color:#eb6161">&#9644;&#9656;</span> ERROR / BLOCKED</div>
                   <div><span style="color:#7d8697">&#9644;&#9656;</span> CONTRACT / HANDOFF / SUBAGENT</div>
@@ -919,7 +948,8 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
               <summary class="btn btn-xs" title="Sequence controls &amp; legend">?</summary>
               <div class="pop-panel align-left" style="min-width:250px">
                 <div style="font-weight:700;color:var(--fg-bright)">Sequence Lifelines</div>
-                <div><span style="color:var(--gold)">&#9733;</span> Group Initiator on far left</div>
+                <div><span style="color:#e0af68">&#9000;</span> User Input (@user) on far left</div>
+                <div><span style="color:var(--gold)">&#9733;</span> Group Initiator next on left</div>
                 <div><span>&#8599;</span> Dashed actor on right = external cross-group peer</div>
                 <div style="border-top:1px solid var(--border);padding-top:5px;color:var(--fg-muted)">
                   Select any group or item in Left Pane to switch group &middot; Drag actor header left/right to reorder &middot; Ctrl+Wheel to zoom
@@ -1009,6 +1039,37 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
           </div>
         </div>
         <div class="dock-body" id="smBody"></div>
+        <form class="transcript-prompt-bar" id="smPromptBar" onsubmit="submitTranscriptPrompt(event)">
+          <div class="prompt-meta-row">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <span class="badge badge-user">&#9000; USER INPUT</span>
+              <span>&rarr;</span>
+              <strong id="smPromptTargetLbl" style="color:var(--fg-bright)">@agent</strong>
+              <span id="smPromptStatusHint" style="color:var(--fg-muted)"></span>
+            </div>
+            <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
+              <input id="smPromptPtr" class="input-sm" placeholder="Optional PTR: file.py#L1-40" style="width:185px;padding:2px 6px;font-size:11px;font-family:var(--mono)" title="Optional comma-separated file#L1-40 pointer(s) to include" />
+              <select id="smPromptMode" class="select-sm" style="padding:2px 6px;font-size:11px" onchange="syncTranscriptPromptControls()" title="How to deliver prompt to this agent">
+                <option value="auto" id="smPromptAutoOpt">Auto</option>
+                <option value="cli">Run CLI Turn (--resume)</option>
+                <option value="inbox">Live Inbox (Hook)</option>
+              </select>
+              <select id="smPromptPerm" class="select-sm" style="padding:2px 6px;font-size:11px" title="Permission policy when running CLI turn">
+                <option value="default">Policy: Default</option>
+                <option value="readonly">Read-only</option>
+                <option value="commands">Allow Cmds</option>
+                <option value="full">Full (Edits+Cmds)</option>
+              </select>
+            </div>
+          </div>
+          <div class="prompt-input-row">
+            <textarea id="smPromptInput" class="prompt-textarea" rows="1"
+                      placeholder="Send message to agent... (Enter to send, Shift+Enter for new line)"
+                      onkeydown="onTranscriptPromptKeydown(event)"
+                      oninput="autoGrowPromptTextarea(this)"></textarea>
+            <button type="submit" id="smPromptSendBtn" class="btn btn-primary" style="height:30px;padding:0 12px;font-weight:600;white-space:nowrap">Send &#9166;</button>
+          </div>
+        </form>
       </section>
     </div>
   </div>
@@ -1517,18 +1578,20 @@ function getActiveSpanInfo(data, precomputedWin) {
   messages.forEach(m => {
     const fRaw = canonicalPeer(m.from_peer, aliases);
     const tRaw = canonicalPeer(m.to_peer, aliases);
-    const f = ['human', 'desk-ui'].includes(fRaw) ? 'user' : fRaw;
+    const f = ['user', 'human', 'desk-ui'].includes(fRaw) ? 'user' : fRaw;
+    const t = ['user', 'human', 'desk-ui'].includes(tRaw) ? 'user' : tRaw;
     if (f) everCommPeers.add(f);
-    if (tRaw && tRaw !== '@all' && tRaw !== 'all') everCommPeers.add(tRaw);
+    if (t && t !== '@all' && t !== 'all') everCommPeers.add(t);
     const ts = m.created_at || 0;
     if (!ts || (ts >= filterFloorTs - 0.5 && ts <= effTo + 0.5)) {
       if (f) activePeers.add(f);
-      if (tRaw && tRaw !== '@all' && tRaw !== 'all') activePeers.add(tRaw);
+      if (t && t !== '@all' && t !== 'all') activePeers.add(t);
     }
   });
 
   tasks.forEach(t => {
-    const c = canonicalPeer(t.creator_peer, aliases);
+    const cRaw = canonicalPeer(t.creator_peer, aliases);
+    const c = ['user', 'human', 'desk-ui'].includes(cRaw) ? 'user' : cRaw;
     const a = canonicalPeer(t.assignee_peer, aliases);
     if (c) everCommPeers.add(c);
     if (a) everCommPeers.add(a);
@@ -2019,7 +2082,7 @@ function vendorColor(v) {
   const lv = String(v || '').toLowerCase();
   if (lv.includes('claude')) return '#d99c7b';
   if (lv.includes('agy') || lv.includes('antigravity')) return '#82b2ee';
-  if (lv.includes('human') || lv.includes('user')) return '#bac3d1';
+  if (lv.includes('human') || lv.includes('user')) return '#e0af68';
   return '#8e96a5';
 }
 
@@ -2027,6 +2090,7 @@ function vendorBadge(v) {
   const lv = String(v || '').toLowerCase();
   if (lv.includes('claude')) return '<span class="badge badge-claude">CLAUDE</span>';
   if (lv.includes('agy') || lv.includes('antigravity')) return '<span class="badge badge-agy">AGY</span>';
+  if (lv.includes('human') || lv.includes('user')) return '<span class="badge badge-user">USER</span>';
   return '<span class="badge badge-other">' + esc((v || 'PEER').toUpperCase()) + '</span>';
 }
 
@@ -2374,6 +2438,7 @@ async function refreshState() {
     renderSessions(data);
     renderTasks(data.tasks || [], data.workers || []);
     renderMessages(data.messages || []);
+    refreshOpenSessionDetail(false);
   } catch (e) {
     document.getElementById('liveDot').style.background = 'var(--red)';
   }
@@ -2900,7 +2965,7 @@ function renderSessions(data) {
         const vCol = vendorColor(s.vendor);
         return `
           <div class="tree-branch-node">
-            <div class="card" style="padding:5px 7px;opacity:${sOp};cursor:pointer" onclick="openSessionModal('${esc(s.session_id)}','${esc(s.vendor)}',${s.pid||0},'','${esc(s.name)}')">
+            <div class="card" style="padding:5px 7px;opacity:${sOp};cursor:pointer" onclick="openSessionModal('${esc(s.session_id)}','${esc(s.vendor)}',${s.pid||0},'','${esc(s.name)}','${esc(s.name)}','${esc(s.cwd||'')}')">
               <div class="card-head" style="margin-bottom:0">
                 <div style="display:flex;align-items:center;gap:5px;min-width:0">
                   <span class="status-dot dot-${esc(s.status)}"></span>
@@ -3022,12 +3087,14 @@ function renderFlowchartAndSequence(data) {
 
   const attachedMemberIds = new Set();
   trees.forEach(tr => tr.members.forEach(m => attachedMemberIds.add(m.peer_id)));
+  const isHumanHandle = h => ['user', 'human', 'desk-ui'].includes(h);
   const hasVisibleHumanTraffic = trees.length > 0 && (
     (data.gates || []).some(g => attachedMemberIds.has(canonicalPeer(g.peer_id, aliases))) ||
+    tasks.some(t => isHumanHandle(canonicalPeer(t.creator_peer, aliases)) && attachedMemberIds.has(canonicalPeer(t.assignee_peer, aliases))) ||
     messages.some(m => {
       const f = canonicalPeer(m.from_peer, aliases);
       const t = canonicalPeer(m.to_peer, aliases);
-      return (['user', 'human', 'desk-ui'].includes(f) && attachedMemberIds.has(t)) || (t === 'user' && attachedMemberIds.has(f));
+      return (isHumanHandle(f) && attachedMemberIds.has(t)) || (isHumanHandle(t) && attachedMemberIds.has(f));
     })
   );
 
@@ -3064,17 +3131,17 @@ function renderFlowchartAndSequence(data) {
   messages.forEach(m => {
     const rawFrom = canonicalPeer(m.from_peer, aliases);
     const rawTo = canonicalPeer(m.to_peer, aliases);
-    const fromId = ['human', 'desk-ui'].includes(rawFrom) && candidateNodeIds.has('user') ? 'user' : rawFrom;
+    const fromId = isHumanHandle(rawFrom) && candidateNodeIds.has('user') ? 'user' : rawFrom;
     const targets = (rawTo === '@all' || rawTo === 'all')
       ? Array.from(candidateNodeIds).filter(k => k !== fromId && k !== 'user' && !k.startsWith('sub:'))
-      : [rawTo === 'user' && candidateNodeIds.has('user') ? 'user' : rawTo];
+      : [isHumanHandle(rawTo) && candidateNodeIds.has('user') ? 'user' : rawTo];
 
     targets.forEach(toId => {
       if (!candidateNodeIds.has(fromId) || !candidateNodeIds.has(toId) || fromId === toId) return;
       const tid = (m.task_id && m.task_id !== '-') ? m.task_id : '';
       if (tid) {
         msgAnyTasks.add(tid);
-        if (m.kind === 'DISPATCH') msgDispatchTasks.add(tid);
+        if (m.kind === 'DISPATCH' || m.kind === 'PROMPT') msgDispatchTasks.add(tid);
       }
       const tObj = tid ? tasksById.get(tid) : null;
       const ptrSet = new Set();
@@ -3082,16 +3149,17 @@ function renderFlowchartAndSequence(data) {
         String(m.ptr).split(',').map(x => x.trim()).filter(Boolean).forEach(p => ptrSet.add(p));
       }
       if (tObj) {
-        if (m.kind === 'DISPATCH') {
+        if (m.kind === 'DISPATCH' || m.kind === 'PROMPT') {
           if (tObj.contract_ptr) ptrSet.add(tObj.contract_ptr);
           try { (JSON.parse(tObj.input_ptrs_json || '[]') || []).filter(Boolean).forEach(p => ptrSet.add(p)); } catch (e) {}
-        } else if (['VERDICT', 'DONE', 'BLOCKED', 'ERROR', 'NEED_DATA'].includes(m.kind)) {
+        } else if (['VERDICT', 'DONE', 'RESPONSE', 'ANSWER', 'BLOCKED', 'ERROR', 'NEED_DATA'].includes(m.kind)) {
           if (tObj.result_ptr) ptrSet.add(tObj.result_ptr);
         }
       }
       const allPtrList = Array.from(ptrSet);
       const primaryPtr = (m.ptr && m.ptr !== '-') ? String(m.ptr).split(',')[0].trim() : (allPtrList[0] || '');
       const eKey = `msg:${m.msg_id}:${toId}`;
+      const isUserReturn = (toId === 'user' && ['RESPONSE', 'ANSWER', 'VERDICT', 'DONE'].includes(m.kind));
       allRawCommEdges.push({
         key: eKey,
         msg_id: m.msg_id || 0,
@@ -3115,8 +3183,8 @@ function renderFlowchartAndSequence(data) {
         label: `${m.kind}${tid ? ' ' + tid : ''} (${m.est_tokens || 0}t)`,
         wire_text: m.wire_text || m.summary || '',
         summary: m.wire_text || m.summary || '',
-        running: Boolean(tObj && tObj.status === 'running' && m.kind === 'DISPATCH'),
-        dashed: false,
+        running: Boolean(tObj && tObj.status === 'running' && (m.kind === 'DISPATCH' || m.kind === 'PROMPT')),
+        dashed: isUserReturn,
         ptr: primaryPtr,
         all_ptrs: allPtrList.join(','),
         ws: tObj ? (tObj.workspace || '') : ''
@@ -3124,9 +3192,10 @@ function renderFlowchartAndSequence(data) {
     });
   });
 
-  // Backfill task dispatch entries for tasks without an explicit DISPATCH message in window
+  // Backfill task dispatch/prompt entries for tasks without an explicit DISPATCH/PROMPT message in window
   tasks.forEach(t => {
-    const c = canonicalPeer(t.creator_peer, aliases);
+    const cRaw = canonicalPeer(t.creator_peer, aliases);
+    const c = isHumanHandle(cRaw) && candidateNodeIds.has('user') ? 'user' : cRaw;
     const a = canonicalPeer(t.assignee_peer, aliases);
     if (!candidateNodeIds.has(c) || !candidateNodeIds.has(a) || c === a) return;
     if (msgDispatchTasks.has(t.task_id)) return;
@@ -3138,7 +3207,9 @@ function renderFlowchartAndSequence(data) {
     if (!msgAnyTasks.has(t.task_id) && t.result_ptr) ptrSet.add(t.result_ptr);
     const allPtrList = Array.from(ptrSet);
     const hasReturn = msgAnyTasks.has(t.task_id);
-    const bkKind = (!hasReturn && (t.status === 'failed' || t.status === 'blocked')) ? 'BLOCKED' : 'DISPATCH';
+    const bkKind = (!hasReturn && (t.status === 'failed' || t.status === 'blocked'))
+      ? 'BLOCKED'
+      : (c === 'user' ? 'PROMPT' : 'DISPATCH');
     const eKey = `task:${t.task_id}`;
     allRawCommEdges.push({
       key: eKey,
@@ -3173,7 +3244,7 @@ function renderFlowchartAndSequence(data) {
   allRawCommEdges.sort((a, b) => (a.ts - b.ts) || ((a.msg_id || 0) - (b.msg_id || 0)));
 
   const kindColors = {
-    DISPATCH: '#6292d9', VERDICT: '#54a362', DONE: '#54a362',
+    DISPATCH: '#6292d9', PROMPT: '#e0af68', VERDICT: '#54a362', DONE: '#54a362', RESPONSE: '#54a362',
     CONTRACT: '#7d8697', HANDOFF: '#7d8697', SUBAGENT: '#7d8697',
     NEEDS_USER: '#dd953e', QUESTION: '#dd953e', NEED_DATA: '#dd953e',
     ANSWER: '#54a362', BLOCKED: '#eb6161', ERROR: '#eb6161'
@@ -3220,12 +3291,12 @@ function renderFlowchartAndSequence(data) {
     ? allRawCommEdges
         .filter(ce => !ce.ts || (ce.ts >= filterFloorTs - 0.5 && ce.ts <= effTo + 0.5))
         .map(ce => {
-          if (!FLOW_TIME_FILTER.followTo && ce.kind === 'DISPATCH' && ce.task_id) {
+          if (!FLOW_TIME_FILTER.followTo && (ce.kind === 'DISPATCH' || ce.kind === 'PROMPT') && ce.task_id) {
             const hasFinishInWindow = allRawCommEdges.some(r =>
               r.task_id === ce.task_id &&
               r.ts > ce.ts &&
               r.ts <= effTo + 0.5 &&
-              ['VERDICT', 'DONE', 'BLOCKED'].includes(r.kind)
+              ['VERDICT', 'DONE', 'RESPONSE', 'ANSWER', 'BLOCKED'].includes(r.kind)
             );
             return {...ce, running: !hasFinishInWindow};
           }
@@ -3438,7 +3509,9 @@ function renderFlowchartAndSequence(data) {
   } else {
     const pairBuckets = new Map();
     visibleRawCommEdges.forEach(ce => {
-      const pairKey = [ce.from, ce.to].sort().join('<->');
+      // Keep User Input -> Agent (Message) and Agent -> User Input (Response) as distinct directed edges!
+      const isUserEdge = (ce.from === 'user' || ce.to === 'user');
+      const pairKey = isUserEdge ? `userdir:${ce.from}->${ce.to}` : [ce.from, ce.to].sort().join('<->');
       if (!pairBuckets.has(pairKey)) pairBuckets.set(pairKey, []);
       pairBuckets.get(pairKey).push(ce);
     });
@@ -3466,19 +3539,22 @@ function renderFlowchartAndSequence(data) {
         return;
       }
 
-      // Multiple communications between these two nodes -> bundle into 1 aggregated connection line!
-      const [idA, idB] = pairKey.split('<->');
-      const pA = nodePos.get(idA);
-      const pB = nodePos.get(idB);
-      const aInit = Boolean(pA && pA.node && pA.node.is_initiator);
-      const bInit = Boolean(pB && pB.node && pB.node.is_initiator);
+      // Multiple communications -> bundle into 1 aggregated connection line (directed for user message vs response)!
+      const isUserDirected = pairKey.startsWith('userdir:');
       let primaryFrom = grp[0].from;
       let primaryTo = grp[0].to;
-      if (aInit && !bInit) { primaryFrom = idA; primaryTo = idB; }
-      else if (bInit && !aInit) { primaryFrom = idB; primaryTo = idA; }
-      else if (pA && pB && (pA.x + pA.w / 2) !== (pB.x + pB.w / 2)) {
-        primaryFrom = (pA.x + pA.w / 2) < (pB.x + pB.w / 2) ? idA : idB;
-        primaryTo = primaryFrom === idA ? idB : idA;
+      if (!isUserDirected) {
+        const [idA, idB] = pairKey.split('<->');
+        const pA = nodePos.get(idA);
+        const pB = nodePos.get(idB);
+        const aInit = Boolean(pA && pA.node && pA.node.is_initiator);
+        const bInit = Boolean(pB && pB.node && pB.node.is_initiator);
+        if (aInit && !bInit) { primaryFrom = idA; primaryTo = idB; }
+        else if (bInit && !aInit) { primaryFrom = idB; primaryTo = idA; }
+        else if (pA && pB && (pA.x + pA.w / 2) !== (pB.x + pB.w / 2)) {
+          primaryFrom = (pA.x + pA.w / 2) < (pB.x + pB.w / 2) ? idA : idB;
+          primaryTo = primaryFrom === idA ? idB : idA;
+        }
       }
       let fwdList = grp.filter(x => x.from === primaryFrom && x.to === primaryTo);
       let revList = grp.filter(x => x.from === primaryTo && x.to === primaryFrom);
@@ -3489,17 +3565,20 @@ function renderFlowchartAndSequence(data) {
       const bidirectional = fwdList.length > 0 && revList.length > 0;
       const taskIds = Array.from(new Set(grp.map(x => x.task_id).filter(Boolean)));
       const totalTokens = grp.reduce((acc, x) => acc + (x.est_tokens || 0), 0);
-      const anyRunning = grp.some(x => x.running) || (FLOW_TIME_FILTER.followTo && taskIds.some(tid => (tasksById.get(tid) || {}).status === 'running'));
+      const anyRunning = grp.some(x => x.running) || (
+        FLOW_TIME_FILTER.followTo && (!isUserDirected || primaryFrom === 'user') && taskIds.some(tid => (tasksById.get(tid) || {}).status === 'running')
+      );
       const errCount = grp.filter(x => x.kind === 'ERROR' || x.kind === 'BLOCKED').length;
       const needCount = grp.filter(x => ['NEED_DATA', 'NEEDS_USER', 'QUESTION'].includes(x.kind)).length;
       const latest = grp[grp.length - 1];
-      const domKind = anyRunning ? 'DISPATCH' : latest.kind;
+      const domKind = anyRunning ? (primaryFrom === 'user' ? 'PROMPT' : 'DISPATCH') : latest.kind;
       const fwdLast = fwdList[fwdList.length - 1];
       const revLast = revList[revList.length - 1];
-      const endMarkerKind = anyRunning ? 'DISPATCH' : (fwdLast ? fwdLast.kind : domKind);
+      const endMarkerKind = anyRunning ? domKind : (fwdLast ? fwdLast.kind : domKind);
       const startMarkerKind = revLast ? revLast.kind : domKind;
 
       const dirSym = bidirectional ? '⇄' : '→';
+      const nounWord = primaryFrom === 'user' ? 'prompts' : (primaryTo === 'user' ? 'responses' : 'msgs');
       const taskPart = taskIds.length === 1 ? taskIds[0] : (taskIds.length > 1 ? `${taskIds.length} tasks` : `${totalTokens}t`);
       const stateSuffix = anyRunning
         ? ' · run'
@@ -3527,12 +3606,12 @@ function renderFlowchartAndSequence(data) {
         kind: domKind,
         startMarkerKind,
         endMarkerKind,
-        labelPrefix: `${dirSym} ${grp.length} msgs`,
+        labelPrefix: `${dirSym} ${grp.length} ${nounWord}`,
         labelRest: ` · ${taskPart}${stateSuffix}`,
-        label: `${dirSym} ${grp.length} msgs · ${taskPart}${stateSuffix}`,
-        summary: `@${primaryFrom} ${dirSym} @${primaryTo}: ${grp.length} communications (${totalTokens} tok)`,
+        label: `${dirSym} ${grp.length} ${nounWord} · ${taskPart}${stateSuffix}`,
+        summary: `@${primaryFrom} ${dirSym} @${primaryTo}: ${grp.length} ${nounWord} (${totalTokens} tok)`,
         running: anyRunning,
-        dashed: false,
+        dashed: Boolean(primaryTo === 'user' && !anyRunning),
         ptr: latestWithPtr ? (latestWithPtr.ptr || '') : '',
         ws: latestWithPtr ? (latestWithPtr.ws || '') : ''
       });
@@ -3656,12 +3735,15 @@ function renderFlowchartAndSequence(data) {
   incomingGroups.forEach((grp, gKey) => {
     const p2 = nodePos.get(grp[0].to);
     const isLeftSide = gKey.endsWith(':L');
+    const alsoHasOutOnSide = (outgoingGroups.get(gKey) || []).length > 1;
     grp.sort((a, b) => (nodePos.get(a.from).y - nodePos.get(b.from).y) || a.label.localeCompare(b.label));
     if (grp.length === 1) {
-      const ratio = grp[0].isAggregated ? 0.50 : (isLeftSide ? 0.36 : 0.66);
+      const isUserDir = (grp[0].from === 'user' || grp[0].to === 'user');
+      const ratio = (grp[0].isAggregated && !isUserDir) ? 0.50 : (isLeftSide ? 0.36 : 0.66);
       edgeTargetY.set(grp[0].key, p2.y + p2.h * ratio);
     } else {
-      const padTop = 16, padBot = 14;
+      const padTop = alsoHasOutOnSide ? 22 : 16;
+      const padBot = alsoHasOutOnSide ? 11 : 14;
       const usableH = Math.max(18, p2.h - padTop - padBot);
       grp.forEach((e, i) => {
         edgeTargetY.set(e.key, p2.y + padTop + (usableH * i) / (grp.length - 1));
@@ -3673,12 +3755,15 @@ function renderFlowchartAndSequence(data) {
   outgoingGroups.forEach((grp, gKey) => {
     const p1 = nodePos.get(grp[0].from);
     const isRightSide = gKey.endsWith(':R');
+    const alsoHasInOnSide = (incomingGroups.get(gKey) || []).length > 1;
     grp.sort((a, b) => (nodePos.get(a.to).y - nodePos.get(b.to).y) || a.label.localeCompare(b.label));
     if (grp.length === 1) {
-      const ratio = grp[0].isAggregated ? 0.50 : (isRightSide ? 0.36 : 0.66);
+      const isUserDir = (grp[0].from === 'user' || grp[0].to === 'user');
+      const ratio = (grp[0].isAggregated && !isUserDir) ? 0.50 : (isRightSide ? 0.36 : 0.66);
       edgeSourceY.set(grp[0].key, p1.y + p1.h * ratio);
     } else {
-      const padTop = 16, padBot = 14;
+      const padTop = alsoHasInOnSide ? 13 : 16;
+      const padBot = alsoHasInOnSide ? 21 : 14;
       const usableH = Math.max(18, p1.h - padTop - padBot);
       grp.forEach((e, i) => {
         edgeSourceY.set(e.key, p1.y + padTop + (usableH * i) / (grp.length - 1));
@@ -3787,6 +3872,44 @@ function renderFlowchartAndSequence(data) {
           <text x="${info.x + 10}" y="${info.y + 17}" fill="#b6becc" font-family="monospace" font-size="10" font-weight="600">[${esc(sb.agent_type)}] ${esc(shortModelLabel(sb.main_model||''))}</text>
           <text x="${info.x + 10}" y="${info.y + 35}" fill="#a09e98" font-family="monospace" font-size="10.2">${esc(sb.description.slice(0, maxChars))}</text>
           ${renderResizeGripSvg(pid, info.x, info.y, nw, nh)}
+        </g>
+      `;
+    }
+
+    if (pid === 'user') {
+      const userPrompts = visibleRawCommEdges.filter(e => e.from === 'user');
+      const userResps = visibleRawCommEdges.filter(e => e.to === 'user');
+      const latestPromptObj = userPrompts.length ? userPrompts[userPrompts.length - 1] : null;
+      const latestSnippet = latestPromptObj
+        ? String(latestPromptObj.raw_summary || latestPromptObj.summary || '').replace(/\s+/g, ' ').trim()
+        : 'Send prompt from Transcript Window';
+      const waitingReply = FLOW_TIME_FILTER.followTo && userPrompts.some(e => e.running);
+      const isUserSel = SELECTED_ITEM_KEY === 'peer:user';
+      const uCol = '#e0af68';
+      const actionBoxH = Math.max(21, nh - 75);
+      return `
+        <g class="flow-draggable-node" ${nodeOpacityAttr}
+           onmousedown="startFlowNodeDrag(event,'user')"
+           onclick="if(!wasRecentFlowDrag())openUserInputInspector()">
+          <title>User Input Node (@user) — ${userPrompts.length} message(s) sent, ${userResps.length} response(s) received. Click to inspect all prompts &amp; responses.</title>
+          <rect x="${info.x}" y="${info.y}" width="${nw}" height="${nh}" rx="6"
+                fill="#1b1b1f" stroke="${isUserSel ? '#3b7bfa' : (waitingReply ? '#54a362' : '#6c5a3e')}"
+                stroke-width="${isUserSel ? '2.1' : '1.4'}" />
+          <rect x="${info.x}" y="${info.y}" width="${nw}" height="3" rx="2" fill="${isUserSel ? '#3b7bfa' : uCol}" fill-opacity="0.86" />
+          <circle cx="${info.x + 13}" cy="${info.y + 18}" r="3.8"
+                  fill="${waitingReply ? '#54a362' : uCol}"
+                  class="${waitingReply ? 'pulse-dot' : ''}" />
+          <text x="${info.x + 22}" y="${info.y + 22}" fill="#e6bd7f" font-family="monospace" font-size="11.5" font-weight="700">&#9000; USER INPUT</text>
+          <text x="${info.x + nw - 10}" y="${info.y + 21}" text-anchor="end" fill="${uCol}" font-family="monospace" font-size="9.5" font-weight="600">@USER</text>
+
+          <rect x="${info.x + 8}" y="${info.y + 28}" width="${nw - 16}" height="16" rx="3" fill="#131519" stroke="#332e26" />
+          <text x="${info.x + 14}" y="${info.y + 39}" fill="#c8c2b6" font-family="monospace" font-size="9.5">sent: ${userPrompts.length} msg${userPrompts.length === 1 ? '' : 's'} &middot; recv: ${userResps.length} resp</text>
+
+          <rect x="${info.x + 8}" y="${info.y + 48}" width="${nw - 16}" height="${actionBoxH}" rx="3" fill="#101215" stroke="#282c35" />
+          <text x="${info.x + 14}" y="${info.y + 62}" fill="#b2b2b2" font-family="monospace" font-size="9.8">&gt; ${esc(latestSnippet.slice(0, maxChars))}</text>
+
+          <text x="${info.x + 10}" y="${info.y + nh - 10}" fill="#8c92a0" font-family="monospace" font-size="9.8">${esc((waitingReply ? 'awaiting agent response...' : 'transcript prompt · click to view').slice(0, maxChars))}</text>
+          ${renderResizeGripSvg('user', info.x, info.y, nw, nh)}
         </g>
       `;
     }
@@ -4108,31 +4231,38 @@ function renderSequenceDiagram(data) {
   const msgDispatchTasks = new Set();
 
   (data.messages || []).forEach(m => {
-    const f = canonicalPeer(m.from_peer, aliases);
-    const to = canonicalPeer(m.to_peer, aliases);
-    const isBroadcast = (to === '@all' || to === 'all');
+    const fRaw = canonicalPeer(m.from_peer, aliases);
+    const toRaw = canonicalPeer(m.to_peer, aliases);
+    const isHuman = h => ['user', 'human', 'desk-ui'].includes(h);
+    const f = isHuman(fRaw) ? 'user' : fRaw;
+    const isBroadcast = (toRaw === '@all' || toRaw === 'all');
+    const to = (!isBroadcast && isHuman(toRaw)) ? 'user' : toRaw;
     const inGroup = groupMemberSet.has(f) || groupMemberSet.has(to) || (isBroadcast && groupMemberSet.has(f));
     if (!inGroup) return;
-    if (m.kind === 'DISPATCH' && m.task_id && m.task_id !== '-') {
+    if ((m.kind === 'DISPATCH' || m.kind === 'PROMPT') && m.task_id && m.task_id !== '-') {
       msgDispatchTasks.add(m.task_id);
     }
-    if (!isBroadcast && to && !candidateActors.has(to) && ['user', 'human'].includes(to)) {
-      candidateActors.add(to);
-      actorMeta.set(to, {id: to, vendor: 'human', model: 'operator', fallbackTs: m.created_at || 0, isInit: false});
+    if ((f === 'user' || to === 'user') && !candidateActors.has('user')) {
+      candidateActors.add('user');
+      actorMeta.set('user', {
+        id: 'user',
+        displayLabel: '⌨ USER INPUT (@user)',
+        vendor: 'human',
+        model: 'transcript prompt',
+        fallbackTs: m.created_at || 0,
+        isUser: true,
+        isInit: false,
+        isSub: false,
+        isExternal: false
+      });
     }
-    if (f && !candidateActors.has(f) && ['user', 'human', 'desk-ui'].includes(f)) {
-      const uId = 'user';
-      candidateActors.add(uId);
-      if (!actorMeta.has(uId)) actorMeta.set(uId, {id: uId, vendor: 'human', model: 'operator', fallbackTs: m.created_at || 0, isInit: false});
-    }
-    const normFrom = ['human', 'desk-ui'].includes(f) && candidateActors.has('user') ? 'user' : f;
-    if (!candidateActors.has(normFrom)) return;
+    if (!candidateActors.has(f)) return;
     if (!isBroadcast && !candidateActors.has(to)) return;
 
     events.push({
       ts: m.created_at || 0,
       msg_id: m.msg_id || 0,
-      from: normFrom,
+      from: f,
       to: isBroadcast ? '@all' : to,
       is_broadcast: isBroadcast,
       kind: m.kind,
@@ -4143,15 +4273,30 @@ function renderSequenceDiagram(data) {
       tokens: m.est_tokens || 0,
       ptr: m.ptr || '',
       ws: selectedTree.workspace || '',
-      is_return: ['VERDICT', 'DONE', 'ANSWER'].includes(m.kind)
+      is_return: ['VERDICT', 'DONE', 'ANSWER', 'RESPONSE'].includes(m.kind)
     });
   });
 
-  // Backfill DISPATCH / running status for tasks in this group that predated explicit DISPATCH messages
+  // Backfill DISPATCH / PROMPT / running status for tasks in this group that predated explicit messages
   tasks.forEach(t => {
-    const c = canonicalPeer(t.creator_peer, aliases);
+    const cRaw = canonicalPeer(t.creator_peer, aliases);
+    const c = ['user', 'human', 'desk-ui'].includes(cRaw) ? 'user' : cRaw;
     const a = canonicalPeer(t.assignee_peer, aliases);
     if (!groupMemberSet.has(c) && !groupMemberSet.has(a)) return;
+    if (c === 'user' && groupMemberSet.has(a) && !candidateActors.has('user')) {
+      candidateActors.add('user');
+      actorMeta.set('user', {
+        id: 'user',
+        displayLabel: '⌨ USER INPUT (@user)',
+        vendor: 'human',
+        model: 'transcript prompt',
+        fallbackTs: t.created_at || 0,
+        isUser: true,
+        isInit: false,
+        isSub: false,
+        isExternal: false
+      });
+    }
     if (c && a && candidateActors.has(c) && candidateActors.has(a) && !msgDispatchTasks.has(t.task_id)) {
       let inPtr = '';
       try { inPtr = (JSON.parse(t.input_ptrs_json || '[]')[0] || ''); } catch (e) {}
@@ -4160,7 +4305,7 @@ function renderSequenceDiagram(data) {
         msg_id: 0,
         from: c,
         to: a,
-        kind: 'DISPATCH',
+        kind: c === 'user' ? 'PROMPT' : 'DISPATCH',
         task_id: t.task_id,
         summary: `[${t.kind}] ${t.title}`,
         tokens: 0,
@@ -4221,7 +4366,11 @@ function renderSequenceDiagram(data) {
   const defaultActors = Array.from(candidateActors).sort((a, b) => {
     const ma = actorMeta.get(a) || {};
     const mb = actorMeta.get(b) || {};
-    // 1. Owned group Initiator on far left; external cross-group actors on far right!
+    // 0. User Input node (@user) on far left (column 0)!
+    const ua = ma.isUser ? 1 : 0;
+    const ub = mb.isUser ? 1 : 0;
+    if (ua !== ub) return ub - ua;
+    // 1. Owned group Initiator next on left; external cross-group actors on far right!
     const ia = ma.isInit ? 1 : 0;
     const ib = mb.isInit ? 1 : 0;
     if (ia !== ib) return ib - ia;
@@ -4250,11 +4399,16 @@ function renderSequenceDiagram(data) {
     const kept = savedOrder.filter(id => validSet.has(id));
     const keptSet = new Set(kept);
     const newlyAdded = defaultActors.filter(id => !keptSet.has(id));
-    const newInits = newlyAdded.filter(id => (actorMeta.get(id) || {}).isInit);
-    const newOthers = newlyAdded.filter(id => !(actorMeta.get(id) || {}).isInit);
+    const newUsers = newlyAdded.filter(id => (actorMeta.get(id) || {}).isUser);
+    const newInits = newlyAdded.filter(id => !(actorMeta.get(id) || {}).isUser && (actorMeta.get(id) || {}).isInit);
+    const newOthers = newlyAdded.filter(id => !(actorMeta.get(id) || {}).isUser && !(actorMeta.get(id) || {}).isInit);
     let lastInitIdx = -1;
-    kept.forEach((id, idx) => { if ((actorMeta.get(id) || {}).isInit) lastInitIdx = idx; });
+    kept.forEach((id, idx) => {
+      const km = actorMeta.get(id) || {};
+      if (km.isUser || km.isInit) lastInitIdx = idx;
+    });
     orderedActors = [
+      ...newUsers,
       ...kept.slice(0, lastInitIdx + 1),
       ...newInits,
       ...kept.slice(lastInitIdx + 1),
@@ -4330,7 +4484,7 @@ function renderSequenceDiagram(data) {
   events.forEach((ev, idx) => {
     if (!ev.task_id || ev.task_id === '-') return;
     const cur = taskSpanRows.get(ev.task_id) || {worker: '', startIdx: idx, endIdx: idx, running: false};
-    if (ev.kind === 'DISPATCH') cur.worker = ev.to;
+    if (ev.kind === 'DISPATCH' || ev.kind === 'PROMPT') cur.worker = ev.to;
     if (ev.is_return && !cur.worker) cur.worker = ev.from;
     cur.startIdx = Math.min(cur.startIdx, idx);
     cur.endIdx = Math.max(cur.endIdx, idx);
@@ -4345,7 +4499,7 @@ function renderSequenceDiagram(data) {
   });
 
   const kindColors = {
-    DISPATCH: '#6292d9', VERDICT: '#54a362', DONE: '#54a362',
+    DISPATCH: '#6292d9', PROMPT: '#e0af68', VERDICT: '#54a362', DONE: '#54a362', RESPONSE: '#54a362',
     CONTRACT: '#7d8697', HANDOFF: '#7d8697',
     NEEDS_USER: '#dd953e', QUESTION: '#dd953e', NEED_DATA: '#dd953e',
     ANSWER: '#54a362', BLOCKED: '#eb6161', ERROR: '#eb6161'
@@ -4356,7 +4510,7 @@ function renderSequenceDiagram(data) {
     const slotCx = actorSlotX.get(id);
     const isDraggingThis = Boolean(SEQ_DRAG && SEQ_DRAG.moved && SEQ_DRAG.groupKey === groupKey && SEQ_DRAG.actorId === id);
     const m = actorMeta.get(id) || {id, vendor: 'peer', model: ''};
-    const vCol = isDraggingThis ? '#3b7bfa' : (m.isInit ? '#5b6579' : '#3f4654');
+    const vCol = isDraggingThis ? '#3b7bfa' : (m.isUser ? '#6c5a3e' : (m.isInit ? '#5b6579' : '#3f4654'));
     const topAccent = vendorColor(m.vendor);
     const titleTxt = m.displayLabel || (`${m.isInit ? '★ ' : ''}@${id.slice(0, 17)}`);
     const act = activities[id] || {};
@@ -4383,17 +4537,20 @@ function renderSequenceDiagram(data) {
       </g>` : '';
 
     const actorDimAttr = (timeFilterInSeq && seqSpan.grayoutInactive && !activeSeqActors.has(id)) ? 'opacity="0.38"' : '';
+    const actorClickAction = m.isUser
+      ? `if(!wasRecentSeqDrag())openUserInputInspector()`
+      : `if(!wasRecentSeqDrag())selectPeerItem('${esc(id)}','${esc(m.session_id||'')}','${esc(m.vendor||'')}',${m.pid||0},'','@${esc(id)}')`;
     return `
       <g ${actorDimAttr}>
         ${dropGhost}
-        <line x1="${cx}" y1="${HEADER_H}" x2="${cx}" y2="${svgH - 22}" stroke="${isDraggingThis ? '#477ee0' : '#3b4250'}" stroke-width="${isDraggingThis ? '1.8' : '1.4'}" stroke-dasharray="5 4" />
+        <line x1="${cx}" y1="${HEADER_H}" x2="${cx}" y2="${svgH - 22}" stroke="${isDraggingThis ? '#477ee0' : (m.isUser ? '#5b4d38' : '#3b4250')}" stroke-width="${isDraggingThis ? '1.8' : '1.4'}" stroke-dasharray="5 4" />
         <g class="seq-draggable-actor"
            onmousedown="startSeqActorDrag(event,'${esc(id)}')"
-           onclick="if(!wasRecentSeqDrag())selectPeerItem('${esc(id)}','${esc(m.session_id||'')}','${esc(m.vendor||'')}',${m.pid||0},'','@${esc(id)}')">
-          <title>Drag left/right to move @${esc(id)} position (click to inspect session)</title>
-          <rect x="${cx - 98}" y="10" width="196" height="50" rx="5" fill="${isDraggingThis ? '#1d222c' : (m.isInit ? '#1b1e24' : '#181a1e')}" stroke="${vCol}" stroke-width="${isDraggingThis ? '2.0' : (m.isInit ? '1.6' : '1.1')}" ${m.isExternal ? 'stroke-dasharray="4 3"' : ''} />
-          <rect x="${cx - 98}" y="10" width="196" height="2.6" rx="2" fill="${isDraggingThis ? '#3b7bfa' : topAccent}" fill-opacity="0.72" />
-          <text x="${cx}" y="28" text-anchor="middle" fill="#a09e98" font-family="monospace" font-size="11.0" font-weight="700">${esc(titleTxt)}</text>
+           onclick="${actorClickAction}">
+          <title>Drag left/right to move @${esc(id)} position (click to inspect ${m.isUser ? 'user prompts & responses' : 'session'})</title>
+          <rect x="${cx - 98}" y="10" width="196" height="50" rx="5" fill="${isDraggingThis ? '#1d222c' : (m.isUser ? '#1b1b1f' : (m.isInit ? '#1b1e24' : '#181a1e'))}" stroke="${vCol}" stroke-width="${isDraggingThis ? '2.0' : ((m.isInit || m.isUser) ? '1.6' : '1.1')}" ${m.isExternal ? 'stroke-dasharray="4 3"' : ''} />
+          <rect x="${cx - 98}" y="10" width="196" height="2.6" rx="2" fill="${isDraggingThis ? '#3b7bfa' : topAccent}" fill-opacity="0.82" />
+          <text x="${cx}" y="28" text-anchor="middle" fill="${m.isUser ? '#e6bd7f' : '#a09e98'}" font-family="monospace" font-size="11.0" font-weight="700">${esc(titleTxt)}</text>
           <text x="${cx}" y="46" text-anchor="middle" fill="#a8b0bd" font-family="monospace" font-size="9.2">${esc(subTxt)}</text>
           ${leftBtn}
           ${rightBtn}
@@ -4667,7 +4824,7 @@ async function sendQuickMsg(ev) {
   if (!summary) return;
   const r = await fetch('/api/messages/send', {
     method: 'POST',
-    headers: {'Content-Type': 'application/json'},
+    headers: {'Content-Type': 'application/json', 'X-Desk-Human-Token': BOOT.ui_secret},
     body: JSON.stringify({from_peer: 'desk-ui', to_peer: to, kind, ptr, summary})
   });
   const res = await r.json();
@@ -5037,6 +5194,10 @@ async function saveDefaultsForm(ev) {
 let SELECTED_ITEM_KEY = '';
 let CURRENT_PTR_DATA = null;
 let CURRENT_ERROR_CTX = null;
+let CURRENT_SESSION_TARGET = null;
+let LAST_SESSION_DETAIL_SIG = '';
+let PROMPT_SENDING = false;
+let PROMPT_FEEDBACK_MSG = '';
 
 function stripPtrLineNumbers(rawText) {
   if (!rawText) return '';
@@ -5388,6 +5549,7 @@ function openBottomDock() {
 
 function closeBottomDock() {
   document.getElementById('bottomDock').classList.remove('open');
+  syncTranscriptPromptBar();
 }
 
 function setDockHeight(px) {
@@ -5877,10 +6039,17 @@ function stepFlowDragAutoEdgePan() {
 })();
 
 function selectPeerItem(peerId, sessionId, vendor, pid, workerId, label, explicitGroupInitiator) {
+  if (peerId === 'user' || peerId === 'human') {
+    openUserInputInspector();
+    return;
+  }
   SELECTED_ITEM_KEY = 'peer:' + peerId;
   CURRENT_EDGE_AGG_DATA = null;
   CURRENT_ERROR_CTX = {peer_id: peerId, worker_id: workerId || ''};
+  let peerCwd = '';
   if (STATE) {
+    const pRec = (STATE.peers || []).find(x => x.peer_id === peerId);
+    if (pRec && pRec.cwd) peerCwd = pRec.cwd;
     const trees = buildInitiatorTrees(STATE);
     const targetGroup = explicitGroupInitiator
       || ((findTreeForPeer(trees, peerId) || {}).initiator)
@@ -5890,7 +6059,7 @@ function selectPeerItem(peerId, sessionId, vendor, pid, workerId, label, explici
     }
     renderSessions(STATE);
   }
-  openSessionModal(sessionId, vendor, pid, workerId, label);
+  openSessionModal(sessionId, vendor, pid, workerId, label, peerId, peerCwd);
 }
 
 async function selectTaskItem(taskId, resultPtr, contractPtr, ws, sid, vnd, wid) {
@@ -5908,15 +6077,17 @@ async function selectTaskItem(taskId, resultPtr, contractPtr, ws, sid, vnd, wid)
   };
   if (STATE) renderTasks(STATE.tasks || [], STATE.workers || []);
   const targetPtr = resultPtr || contractPtr || '';
+  const assigneePeer = (tObj.assignee_peer && tObj.assignee_peer !== 'user') ? tObj.assignee_peer : '';
   if (targetPtr && targetPtr !== '-') {
     // Load both the artifact/pointer content AND worker session tabs in the bottom dock!
-    if (wid || sid) {
-      await openSessionModal(sid, vnd, 0, wid, `${taskId} · Session & Result`);
+    if (wid || sid || assigneePeer) {
+      await openSessionModal(sid, vnd, 0, wid, `${taskId} · Session & Result`, assigneePeer, ws || tObj.workspace || '');
     }
-    await previewPointer(targetPtr, ws, Boolean(wid || sid), `${taskId} · ${shortPath(targetPtr)}`, undefined, true);
-  } else if (wid || sid) {
-    await openSessionModal(sid, vnd, 0, wid, `${taskId} · Worker Session`);
+    await previewPointer(targetPtr, ws, Boolean(wid || sid || assigneePeer), `${taskId} · ${shortPath(targetPtr)}`, undefined, true);
+  } else if (wid || sid || assigneePeer) {
+    await openSessionModal(sid, vnd, 0, wid, `${taskId} · Worker Session`, assigneePeer, ws || tObj.workspace || '');
   } else {
+    CURRENT_SESSION_TARGET = null;
     openBottomDock();
     setSessionTabsVisible(false, false, false);
     const t = tObj;
@@ -5924,12 +6095,14 @@ async function selectTaskItem(taskId, resultPtr, contractPtr, ws, sid, vnd, wid)
     document.getElementById('smBadges').innerHTML = `<span class="badge badge-other">${esc(t.kind||'task')}</span> <span class="badge badge-agy">${esc(t.status||'')}</span>`;
     const errHtml = renderErrorExplanationHtml(CURRENT_ERROR_CTX, '');
     document.getElementById('smBody').innerHTML = `${errHtml}<div class="final-answer-box">${esc(t.verdict || t.title || 'Task queued')}</div>`;
+    syncTranscriptPromptBar();
   }
 }
 
 async function selectMessageItem(msgId, fromPeer, toPeer, kind, taskId, ptr, wireText) {
   SELECTED_ITEM_KEY = 'msg:' + msgId;
   CURRENT_EDGE_AGG_DATA = null;
+  CURRENT_SESSION_TARGET = null;
   const msgObj = ((STATE && STATE.messages) || []).find(m => m.msg_id === msgId) || null;
   CURRENT_ERROR_CTX = {
     msg_id: msgId,
@@ -5953,6 +6126,7 @@ async function selectMessageItem(msgId, fromPeer, toPeer, kind, taskId, ptr, wir
     CURRENT_MODAL_TAB = 'pointer';
     updateModalTabButtons();
     renderSessionModalTab();
+    syncTranscriptPromptBar();
   }
 }
 
@@ -5991,6 +6165,7 @@ async function selectFlowEdge(edgeKey) {
     return;
   }
 
+  CURRENT_SESSION_TARGET = null;
   CURRENT_EDGE_AGG_DATA = e;
   const commCount = (e.comms || []).length;
   const ecBtn = document.getElementById('edgeCommTabBtn');
@@ -6006,6 +6181,7 @@ async function selectFlowEdge(edgeKey) {
     CURRENT_MODAL_TAB = 'edgecomm';
     updateModalTabButtons();
     renderSessionModalTab();
+    syncTranscriptPromptBar();
     // Preload latest pointer silently so the Pointer / Artifact tab is also ready in 1 click
     if (e.ptr && e.ptr !== '-') {
       loadPointerDataSilently(e.ptr, e.ws || '');
@@ -6108,6 +6284,7 @@ async function selectSequenceEvent(idx, ptr, ws, fromPeer, toPeer, kind, taskId,
   if (wasRecentCanvasPan()) return;
   SELECTED_ITEM_KEY = 'seq:' + idx;
   CURRENT_EDGE_AGG_DATA = null;
+  CURRENT_SESSION_TARGET = null;
   const msgObj = msgId ? (((STATE && STATE.messages) || []).find(m => m.msg_id === msgId) || null) : null;
   CURRENT_ERROR_CTX = {
     msg_id: msgId || 0,
@@ -6133,6 +6310,7 @@ async function selectSequenceEvent(idx, ptr, ws, fromPeer, toPeer, kind, taskId,
     CURRENT_MODAL_TAB = 'pointer';
     updateModalTabButtons();
     renderSessionModalTab();
+    syncTranscriptPromptBar();
   }
 }
 
@@ -6149,34 +6327,414 @@ function setSessionTabsVisible(showSessionTabs, showPtrTab, showEdgeCommTab) {
   });
 }
 
-async function openSessionModal(sessionId, vendor, pid, workerId, label) {
+function resolveSessionTargetMeta(sessionId, vendor, pid, workerId, label, explicitPeerId, explicitWs) {
+  let peerId = String(explicitPeerId || '').replace(/^@/, '').trim();
+  let sid = sessionId || '';
+  let vnd = vendor || '';
+  let effPid = pid || 0;
+  let wid = workerId || '';
+  let ws = explicitWs || '';
+  const isSubagent = Boolean(String(sid).startsWith('agent-') || String(label || '').startsWith('Subagent'));
+
+  if (STATE) {
+    const peers = STATE.peers || [];
+    const workers = STATE.workers || [];
+    let pMatch = peerId ? peers.find(p => p.peer_id === peerId) : null;
+    if (!pMatch && sid) pMatch = peers.find(p => p.session_id === sid);
+    if (!pMatch && label && String(label).startsWith('@')) {
+      pMatch = peers.find(p => p.peer_id === String(label).slice(1).trim());
+    }
+    let wMatch = wid ? workers.find(w => w.worker_id === wid) : null;
+    if (!wMatch && (peerId || (pMatch && pMatch.peer_id))) {
+      const pidLook = peerId || pMatch.peer_id;
+      wMatch = workers.find(w => w.peer_id === pidLook);
+    }
+    if (!wMatch && sid) wMatch = workers.find(w => w.session_ref === sid);
+
+    if (pMatch) {
+      peerId = peerId || pMatch.peer_id;
+      sid = sid || pMatch.session_id || '';
+      vnd = vnd || pMatch.vendor || '';
+      effPid = effPid || pMatch.pid || 0;
+      ws = ws || pMatch.cwd || '';
+    }
+    if (wMatch) {
+      peerId = peerId || wMatch.peer_id || '';
+      sid = sid || wMatch.session_ref || '';
+      vnd = vnd || wMatch.vendor || '';
+      wid = wid || wMatch.worker_id || '';
+      ws = ws || wMatch.cwd || '';
+    }
+  }
+  if (!peerId && label && String(label).startsWith('@')) {
+    peerId = String(label).slice(1).trim();
+  }
+  if (!peerId && sid && !isSubagent) {
+    const pref = String(vnd).toLowerCase().includes('agy') || String(vnd).toLowerCase().includes('antigravity') ? 'agy' : 'claude';
+    peerId = `${pref}-${String(sid).slice(0, 8)}`;
+  }
+  return {
+    peerId,
+    sessionId: sid,
+    vendor: vnd,
+    pid: effPid,
+    workerId: wid,
+    workspace: ws,
+    label: label || peerId || sid || wid,
+    isSubagent,
+    recommendedDelivery: 'cli',
+    isRunning: false
+  };
+}
+
+function syncTranscriptPromptControls() {
+  const modeSel = document.getElementById('smPromptMode');
+  const permSel = document.getElementById('smPromptPerm');
+  if (!modeSel || !permSel) return;
+  const rec = (CURRENT_SESSION_TARGET && CURRENT_SESSION_TARGET.recommendedDelivery) || 'cli';
+  const effMode = modeSel.value === 'auto' ? rec : modeSel.value;
+  permSel.style.display = effMode === 'inbox' ? 'none' : 'inline-block';
+}
+
+function syncTranscriptPromptBar() {
+  const bar = document.getElementById('smPromptBar');
+  if (!bar) return;
+  const dock = document.getElementById('bottomDock');
+  const dockOpen = Boolean(dock && dock.classList.contains('open'));
+  const target = CURRENT_SESSION_TARGET;
+  const canPrompt = Boolean(
+    dockOpen
+    && CURRENT_MODAL_TAB === 'transcript'
+    && target
+    && !target.isSubagent
+    && target.peerId !== 'user'
+    && (target.peerId || target.sessionId || target.workerId)
+  );
+  bar.classList.toggle('visible', canPrompt);
+  if (!canPrompt) return;
+
+  const dispHandle = target.peerId || target.label || 'agent';
+  const tgtLbl = document.getElementById('smPromptTargetLbl');
+  if (tgtLbl) tgtLbl.textContent = `@${dispHandle}`;
+
+  const autoOpt = document.getElementById('smPromptAutoOpt');
+  if (autoOpt) {
+    autoOpt.textContent = target.recommendedDelivery === 'inbox'
+      ? 'Auto (Live Inbox)'
+      : 'Auto (CLI Turn)';
+  }
+  const inp = document.getElementById('smPromptInput');
+  if (inp) {
+    inp.placeholder = `Send message to @${dispHandle}... (Enter to send, Shift+Enter for new line)`;
+  }
+  const hintEl = document.getElementById('smPromptStatusHint');
+  if (hintEl) {
+    if (PROMPT_SENDING) {
+      hintEl.textContent = '· Sending prompt...';
+      hintEl.style.color = '#e6bd7f';
+    } else if (target.isRunning) {
+      hintEl.textContent = '· ⏳ Agent processing prompt...';
+      hintEl.style.color = '#8fc198';
+    } else if (PROMPT_FEEDBACK_MSG) {
+      hintEl.textContent = `· ${PROMPT_FEEDBACK_MSG}`;
+      hintEl.style.color = 'var(--fg-muted)';
+    } else {
+      hintEl.textContent = '';
+    }
+  }
+  const sendBtn = document.getElementById('smPromptSendBtn');
+  if (sendBtn) sendBtn.disabled = PROMPT_SENDING;
+  syncTranscriptPromptControls();
+}
+
+function autoGrowPromptTextarea(el) {
+  if (!el || !el.style) return;
+  el.style.height = 'auto';
+  el.style.height = Math.min(108, Math.max(30, el.scrollHeight || 30)) + 'px';
+}
+
+function onTranscriptPromptKeydown(ev) {
+  if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) {
+    ev.preventDefault();
+    submitTranscriptPrompt(ev);
+  }
+}
+
+async function submitTranscriptPrompt(ev) {
+  if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
+  if (PROMPT_SENDING || !CURRENT_SESSION_TARGET) return;
+  const inp = document.getElementById('smPromptInput');
+  const ptrInp = document.getElementById('smPromptPtr');
+  const modeSel = document.getElementById('smPromptMode');
+  const permSel = document.getElementById('smPromptPerm');
+  if (!inp) return;
+  const promptText = String(inp.value || '').trim();
+  if (!promptText) return;
+
+  const target = CURRENT_SESSION_TARGET;
+  PROMPT_SENDING = true;
+  PROMPT_FEEDBACK_MSG = '';
+  syncTranscriptPromptBar();
+
+  try {
+    const payload = {
+      peer_id: target.peerId || '',
+      session_id: target.sessionId || '',
+      vendor: target.vendor || '',
+      pid: target.pid || 0,
+      worker_id: target.workerId || '',
+      workspace: target.workspace || (document.getElementById('wsFilter') ? document.getElementById('wsFilter').value : '') || '',
+      prompt: promptText,
+      ptr: ptrInp ? String(ptrInp.value || '').trim() : '',
+      delivery_mode: modeSel ? modeSel.value : 'auto',
+      perm_mode: permSel ? permSel.value : 'default'
+    };
+    const r = await fetch('/api/session/prompt', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', 'X-Desk-Human-Token': BOOT.ui_secret},
+      body: JSON.stringify(payload)
+    });
+    const res = await r.json();
+    if (!res.ok) {
+      alert(res.error || 'Failed to send user prompt');
+      PROMPT_SENDING = false;
+      syncTranscriptPromptBar();
+      return;
+    }
+    inp.value = '';
+    autoGrowPromptTextarea(inp);
+    if (ptrInp) ptrInp.value = '';
+    if (res.peer_id && CURRENT_SESSION_TARGET) {
+      CURRENT_SESSION_TARGET.peerId = res.peer_id;
+    }
+    if (res.worker && res.worker.worker_id && CURRENT_SESSION_TARGET) {
+      CURRENT_SESSION_TARGET.workerId = res.worker.worker_id;
+    }
+    PROMPT_FEEDBACK_MSG = res.delivery === 'inbox'
+      ? `Queued ${res.task ? res.task.task_id : 'prompt'} in @${res.peer_id} live inbox`
+      : `Dispatched ${res.task ? res.task.task_id : 'prompt'} to @${res.peer_id}`;
+    if (CURRENT_SESSION_TARGET) {
+      CURRENT_SESSION_TARGET.isRunning = true;
+    }
+  } catch (err) {
+    alert('Error sending prompt: ' + err);
+  } finally {
+    PROMPT_SENDING = false;
+    syncTranscriptPromptBar();
+  }
+  await refreshState();
+  await refreshOpenSessionDetail(true);
+}
+
+function computeSessionDetailSignature(d) {
+  if (!d) return '';
+  const turns = d.recent_turns || [];
+  const lastTurn = turns.length ? turns[turns.length - 1] : {};
+  const actPrompts = (d.active_user_prompts || []).map(t => `${t.task_id}:${t.status}`).join(',');
+  return JSON.stringify([
+    d.peer_id || '',
+    d.is_running || false,
+    actPrompts,
+    (d.worker || {}).worker_id || '',
+    (d.worker || {}).status || '',
+    (d.worker_log || '').length,
+    turns.length,
+    lastTurn.role || '',
+    String(lastTurn.text || '').slice(0, 120),
+    String(d.final_response || '').slice(0, 180)
+  ]);
+}
+
+async function refreshOpenSessionDetail(force) {
+  const dock = document.getElementById('bottomDock');
+  if (!dock || !dock.classList.contains('open') || !CURRENT_SESSION_TARGET) return;
+  const target = CURRENT_SESSION_TARGET;
+  if (target.peerId === 'user') return;
+  try {
+    const qs = new URLSearchParams({
+      peer_id: target.peerId || '',
+      session_id: target.sessionId || '',
+      vendor: target.vendor || '',
+      pid: String(target.pid || 0),
+      worker_id: target.workerId || ''
+    });
+    const r = await fetch('/api/session/inspect?' + qs.toString());
+    const data = await r.json();
+    if (!data || !data.ok || !CURRENT_SESSION_TARGET) return;
+    const d = data.detail || {};
+    if (d.peer_id && !target.isSubagent) target.peerId = d.peer_id;
+    if (d.workspace) target.workspace = d.workspace;
+    target.recommendedDelivery = d.recommended_delivery || 'cli';
+    target.isRunning = Boolean(d.is_running);
+    syncTranscriptPromptBar();
+
+    const nextSig = computeSessionDetailSignature(d);
+    if (force || nextSig !== LAST_SESSION_DETAIL_SIG) {
+      LAST_SESSION_DETAIL_SIG = nextSig;
+      CURRENT_MODAL_DETAIL = d;
+      const mm = d.main_model || d.model || '';
+      if (CURRENT_MODAL_TAB !== 'edgecomm' && CURRENT_MODAL_TAB !== 'pointer') {
+        document.getElementById('smBadges').innerHTML = vendorBadge(d.vendor || target.vendor)
+          + (mm ? ` <span class="badge badge-model">${esc(mm)}</span>` : '');
+      }
+      const bodyEl = document.getElementById('smBody');
+      const prevScroll = bodyEl ? bodyEl.scrollTop : 0;
+      renderSessionModalTab();
+      if (bodyEl && !force) bodyEl.scrollTop = prevScroll;
+    }
+  } catch (e) {}
+}
+
+function promptAgentFromInspector(peerId) {
+  const cleanId = String(peerId || '').replace(/^@/, '').trim();
+  if (!cleanId || cleanId === 'user') return;
+  const p = (STATE && (STATE.peers || []).find(x => x.peer_id === cleanId)) || {peer_id: cleanId, vendor: '', session_id: '', pid: 0, cwd: ''};
+  const w = STATE && (STATE.workers || []).find(x => x.peer_id === cleanId);
+  selectPeerItem(cleanId, p.session_id || '', p.vendor || '', p.pid || 0, w ? w.worker_id : '', '@' + cleanId);
+  setTimeout(() => {
+    const inp = document.getElementById('smPromptInput');
+    if (inp && typeof inp.focus === 'function') inp.focus();
+  }, 40);
+}
+
+function openUserInputInspector() {
+  if (!STATE) return;
+  SELECTED_ITEM_KEY = 'peer:user';
+  CURRENT_SESSION_TARGET = null;
+  EDGE_COMM_TASK_FILTER = '';
+  const aliases = STATE.initiator_aliases || {};
+  const tasksById = new Map((STATE.tasks || []).map(t => [t.task_id, t]));
+  const isHuman = h => ['user', 'human', 'desk-ui'].includes(h);
+  const rawMsgs = (STATE.messages || []).slice().reverse();
+  const comms = [];
+  const agentsInvolved = new Set();
+
+  rawMsgs.forEach(m => {
+    const fRaw = canonicalPeer(m.from_peer, aliases);
+    const tRaw = canonicalPeer(m.to_peer, aliases);
+    const f = isHuman(fRaw) ? 'user' : fRaw;
+    const to = (tRaw !== '@all' && tRaw !== 'all' && isHuman(tRaw)) ? 'user' : tRaw;
+    if (f !== 'user' && to !== 'user') return;
+    if (f !== 'user') agentsInvolved.add(f);
+    if (to !== 'user' && to !== '@all' && to !== 'all') agentsInvolved.add(to);
+    const tid = (m.task_id && m.task_id !== '-') ? m.task_id : '';
+    const tObj = tid ? tasksById.get(tid) : null;
+    const ptrStr = (m.ptr && m.ptr !== '-') ? m.ptr : (tObj ? (tObj.result_ptr || '') : '');
+    comms.push({
+      key: `usermsg:${m.msg_id}`,
+      msg_id: m.msg_id || 0,
+      ts: m.created_at || 0,
+      from: f,
+      to,
+      task_id: tid,
+      task_kind: tObj ? (tObj.kind || '') : '',
+      task_status: tObj ? (tObj.status || '') : '',
+      task_title: tObj ? (tObj.title || '') : '',
+      check_status: tObj ? (tObj.check_status || '') : '',
+      roundtrip_s: tObj ? (tObj.roundtrip_s || 0) : 0,
+      kind: m.kind,
+      check_badge: m.check_badge || '',
+      raw_summary: m.summary || '',
+      est_tokens: m.est_tokens || 0,
+      saved_tokens: m.saved_tokens || 0,
+      delivery_ms: m.delivery_ms || 0,
+      wire_text: m.wire_text || m.summary || '',
+      summary: m.wire_text || m.summary || '',
+      running: Boolean(tObj && tObj.status === 'running' && (m.kind === 'PROMPT' || m.kind === 'DISPATCH')),
+      ptr: ptrStr ? String(ptrStr).split(',')[0].trim() : '',
+      all_ptrs: ptrStr || '',
+      ws: tObj ? (tObj.workspace || '') : ''
+    });
+  });
+
+  const agentList = Array.from(agentsInvolved);
+  const fwdCount = comms.filter(c => c.from === 'user').length;
+  const revCount = comms.filter(c => c.to === 'user').length;
+  const taskIds = Array.from(new Set(comms.map(c => c.task_id).filter(Boolean)));
+  const totalTokens = comms.reduce((acc, c) => acc + (c.est_tokens || 0), 0);
+
+  CURRENT_EDGE_AGG_DATA = {
+    key: 'user:all',
+    isUserInspector: true,
+    agentTargets: agentList,
+    from: 'user',
+    to: agentList.length === 1 ? agentList[0] : `${agentList.length || 0} agents`,
+    isAggregated: true,
+    bidirectional: revCount > 0,
+    fwdCount,
+    revCount,
+    count: comms.length,
+    taskIds,
+    totalTokens,
+    errCount: comms.filter(c => c.kind === 'ERROR' || c.kind === 'BLOCKED').length,
+    running: comms.some(c => c.running),
+    comms
+  };
+
+  if (VIEW_MODE === 'flowchart' || VIEW_MODE === 'split') renderFlowchartAndSequence(STATE);
+  if (VIEW_MODE === 'sequence') renderSequenceDiagram(STATE);
+
+  openBottomDock();
+  setSessionTabsVisible(false, false, true);
+  const ecBtn = document.getElementById('edgeCommTabBtn');
+  if (ecBtn) ecBtn.textContent = `User Prompts & Responses (${comms.length})`;
+  document.getElementById('smTitle').textContent = `⌨ User Input (@user) · Prompts (${fwdCount}) & Responses (${revCount})`;
+  document.getElementById('smBadges').innerHTML = `<span class="badge badge-user">${fwdCount} prompts</span> <span class="badge badge-green">${revCount} responses</span>`;
+  CURRENT_MODAL_TAB = 'edgecomm';
+  updateModalTabButtons();
+  renderSessionModalTab();
+  syncTranscriptPromptBar();
+}
+
+async function openSessionModal(sessionId, vendor, pid, workerId, label, explicitPeerId, explicitWs) {
+  if (explicitPeerId === 'user' || label === '@user') {
+    openUserInputInspector();
+    return;
+  }
+  PROMPT_FEEDBACK_MSG = '';
+  CURRENT_SESSION_TARGET = resolveSessionTargetMeta(sessionId, vendor, pid, workerId, label, explicitPeerId, explicitWs);
   openBottomDock();
   setSessionTabsVisible(true, Boolean(CURRENT_PTR_DATA));
-  document.getElementById('smTitle').textContent = `${label || sessionId || workerId}`;
-  document.getElementById('smBadges').innerHTML = vendorBadge(vendor);
+  document.getElementById('smTitle').textContent = `${label || CURRENT_SESSION_TARGET.peerId || sessionId || workerId}`;
+  document.getElementById('smBadges').innerHTML = vendorBadge(CURRENT_SESSION_TARGET.vendor || vendor);
   document.getElementById('smBody').innerHTML = '<div class="empty-hint">Loading live transcript & process telemetry...</div>';
   CURRENT_MODAL_TAB = 'transcript';
   updateModalTabButtons();
+  syncTranscriptPromptBar();
 
   const qs = new URLSearchParams({
-    session_id: sessionId || '',
-    vendor: vendor || '',
-    pid: String(pid || 0),
-    worker_id: workerId || ''
+    peer_id: CURRENT_SESSION_TARGET.peerId || '',
+    session_id: CURRENT_SESSION_TARGET.sessionId || '',
+    vendor: CURRENT_SESSION_TARGET.vendor || '',
+    pid: String(CURRENT_SESSION_TARGET.pid || 0),
+    worker_id: CURRENT_SESSION_TARGET.workerId || ''
   });
   const r = await fetch('/api/session/inspect?' + qs.toString());
   const data = await r.json();
   CURRENT_MODAL_DETAIL = data.detail || {};
+  LAST_SESSION_DETAIL_SIG = computeSessionDetailSignature(CURRENT_MODAL_DETAIL);
+  if (CURRENT_SESSION_TARGET) {
+    if (CURRENT_MODAL_DETAIL.peer_id && !CURRENT_SESSION_TARGET.isSubagent) {
+      CURRENT_SESSION_TARGET.peerId = CURRENT_MODAL_DETAIL.peer_id;
+    }
+    if (CURRENT_MODAL_DETAIL.workspace) {
+      CURRENT_SESSION_TARGET.workspace = CURRENT_MODAL_DETAIL.workspace;
+    }
+    CURRENT_SESSION_TARGET.recommendedDelivery = CURRENT_MODAL_DETAIL.recommended_delivery || 'cli';
+    CURRENT_SESSION_TARGET.isRunning = Boolean(CURRENT_MODAL_DETAIL.is_running);
+  }
   const mm = CURRENT_MODAL_DETAIL.main_model || CURRENT_MODAL_DETAIL.model || '';
   document.getElementById('smBadges').innerHTML = vendorBadge(CURRENT_MODAL_DETAIL.vendor || vendor)
     + (mm ? ` <span class="badge badge-model">${esc(mm)}</span>` : '');
   renderSessionModalTab();
+  syncTranscriptPromptBar();
 }
 
 function switchSessionTab(tab) {
   CURRENT_MODAL_TAB = tab;
   updateModalTabButtons();
   renderSessionModalTab();
+  syncTranscriptPromptBar();
 }
 
 function updateModalTabButtons() {
@@ -6218,15 +6776,16 @@ function renderSessionModalTab() {
     );
 
     const rowsHtml = ordered.map(c => {
-      const kindBadge = ['VERDICT', 'DONE', 'ANSWER'].includes(c.kind) ? 'badge-green'
+      const kindBadge = ['VERDICT', 'DONE', 'ANSWER', 'RESPONSE'].includes(c.kind) ? 'badge-green'
+        : (c.kind === 'PROMPT' ? 'badge-user'
         : (['ERROR', 'BLOCKED'].includes(c.kind) ? 'badge-red'
-        : (['NEED_DATA', 'NEEDS_USER', 'QUESTION'].includes(c.kind) ? 'badge-amber' : 'badge-blue'));
+        : (['NEED_DATA', 'NEEDS_USER', 'QUESTION'].includes(c.kind) ? 'badge-amber' : 'badge-blue')));
       const tokCls = (c.est_tokens || 0) <= 40 ? 'badge-neutral-ok' : 'badge-amber';
       const savedHtml = c.saved_tokens > 0 ? `<span class="badge badge-count">-${c.saved_tokens}t</span>` : '';
       const chkHtml = (c.check_status && c.check_status !== 'na')
         ? `<span class="badge ${c.check_status.startsWith('pass') || c.check_status === 'ok' ? 'badge-neutral-ok' : (c.check_status === 'needs-data' || c.check_status === 'ok+err' ? 'badge-amber' : 'badge-red')}">chk:${esc(c.check_status)}</span>`
         : '';
-      const rtHtml = (c.roundtrip_s > 0 && ['VERDICT', 'DONE', 'BLOCKED'].includes(c.kind))
+      const rtHtml = (c.roundtrip_s > 0 && ['VERDICT', 'DONE', 'RESPONSE', 'ANSWER', 'BLOCKED'].includes(c.kind))
         ? `<span style="font-family:var(--mono);font-size:10.5px;color:var(--fg-muted)">RT ${c.roundtrip_s}s</span>`
         : '';
       const ptrStr = c.all_ptrs || c.ptr || '';
@@ -6238,7 +6797,7 @@ function renderSessionModalTab() {
 
       const shouldExplainError = ['ERROR', 'BLOCKED', 'NEED_DATA'].includes(c.kind)
         || (
-          !['DISPATCH', 'CONTRACT', 'HANDOFF'].includes(c.kind)
+          !['DISPATCH', 'PROMPT', 'CONTRACT', 'HANDOFF'].includes(c.kind)
           && !(c.task_id && tasksWithDedicatedErrRow.has(c.task_id))
           && (
             ['ok+err', 'needs-data', 'perm-denied', 'blocked'].includes(c.check_status)
@@ -6302,6 +6861,13 @@ function renderSessionModalTab() {
       `;
     }).join('');
 
+    const promptJumpPeers = agg.isUserInspector
+      ? (agg.agentTargets || []).slice(0, 4)
+      : (agg.from === 'user' && agg.to !== 'user' ? [agg.to] : (agg.to === 'user' && agg.from !== 'user' ? [agg.from] : []));
+    const promptJumpBtnsHtml = promptJumpPeers.map(pid =>
+      `<button type="button" class="btn btn-xs btn-primary" onclick="promptAgentFromInspector('${esc(pid)}')" title="Open @${esc(pid)} Transcript &amp; Prompt Input">&#9000; Prompt @${esc(pid)}</button>`
+    ).join(' ');
+
     body.innerHTML = `
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:6px 9px;background:#15181d;border:1px solid var(--border);border-radius:5px">
         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-family:var(--mono);font-size:11px">
@@ -6310,7 +6876,8 @@ function renderSessionModalTab() {
           ${agg.totalTokens ? `<span class="badge badge-neutral-ok">${agg.totalTokens} total wire tok</span>` : ''}
           ${taskFilterChips}
         </div>
-        <div style="display:flex;align-items:center;gap:5px">
+        <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
+          ${promptJumpBtnsHtml}
           <button type="button" class="btn btn-xs" onclick="toggleEdgeCommSort()" title="Toggle chronological vs newest-first order">
             ${EDGE_COMM_NEWEST_FIRST ? '&darr; Newest first' : '&uarr; Chronological'}
           </button>
@@ -6363,22 +6930,45 @@ function renderSessionModalTab() {
       }
     }
     const transcriptErrHtml = sessionErrCtx ? renderErrorExplanationHtml(sessionErrCtx, finalAns) : '';
+    const activePrompts = d.active_user_prompts || [];
+    const peerHandle = d.peer_id || (CURRENT_SESSION_TARGET && CURRENT_SESSION_TARGET.peerId) || '';
+    const liveAct = (peerHandle && STATE && STATE.agent_activities && STATE.agent_activities[peerHandle]) || {};
+    const pendingBannerHtml = activePrompts.length
+      ? `<div class="turn-row" style="border-left:2.5px solid #54a362;background:rgba(70,136,82,0.10);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+           <div style="font-family:var(--mono);font-size:11px;color:#98d4a3">
+             <b>&#9203; @${esc(peerHandle || 'agent')}</b> is processing prompt <b>${esc(activePrompts[0].task_id)}</b>: &ldquo;${esc(String(activePrompts[0].title || '').slice(0, 90))}&rdquo;
+           </div>
+           ${liveAct.current_action ? `<span class="badge badge-other">&gt; ${esc(String(liveAct.current_action).slice(0, 65))}</span>` : ''}
+         </div>`
+      : '';
     const turnsHtml = turns.length
-      ? turns.slice().reverse().map(t => `
-          <div class="turn-row ${esc(t.role)}">
-            <div style="font-family:var(--mono);font-size:10.5px;color:var(--fg-muted);margin-bottom:3px">
+      ? turns.slice().reverse().map(t => {
+          const isDeskPrompt = Boolean(t.via_desk && t.role === 'user');
+          const isDeskResp = Boolean(t.via_desk && t.role === 'assistant');
+          const rowCls = isDeskPrompt ? 'user user-desk' : (isDeskResp ? 'assistant assistant-desk' : esc(t.role));
+          const extraBadges = [];
+          if (isDeskPrompt) extraBadges.push('<span class="badge badge-user">USER PROMPT</span>');
+          if (isDeskResp) extraBadges.push(`<span class="badge badge-green">${esc(t.kind || 'RESPONSE')}</span>`);
+          if (t.task_id && t.task_id !== '-') extraBadges.push(`<span class="badge badge-other">${esc(t.task_id)}</span>`);
+          if (t.ptr && t.ptr !== '-') extraBadges.push(renderPtrChips(t.ptr, d.workspace || ''));
+          return `
+          <div class="turn-row ${rowCls}">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-family:var(--mono);font-size:10.5px;color:var(--fg-muted);margin-bottom:3px">
               <b>${esc(t.role.toUpperCase())}</b> ${t.step != null ? '#'+t.step : ''} &middot; ${esc(t.timestamp || '')}
+              ${extraBadges.join(' ')}
             </div>
             <div style="white-space:pre-wrap;word-break:break-word;font-family:var(--mono);font-size:11.5px;line-height:1.45">${esc(t.text)}</div>
           </div>
-        `).join('')
-      : '<div class="empty-hint">No transcript turns recorded for this handle yet.</div>';
+        `;
+        }).join('')
+      : '<div class="empty-hint">No transcript turns recorded for this handle yet. Use the prompt box below to send a message!</div>';
 
     body.innerHTML = `
       ${transcriptErrHtml}
+      ${pendingBannerHtml}
       <div>
         <div style="font-size:11px;font-weight:700;color:var(--agy);text-transform:uppercase;margin-bottom:5px">Final Response / Latest Verdict</div>
-        <div class="final-answer-box">${esc(finalAns || '(No final assistant response yet — check Background & Stream Log tab if still running)')}</div>
+        <div class="final-answer-box">${esc(finalAns || '(No final assistant response yet — send a prompt below or check Background & Stream Log tab if running)')}</div>
       </div>
       <div>
         <div style="font-size:11px;font-weight:700;color:var(--fg-muted);text-transform:uppercase;margin:6px 0">Recent Transcript Slice (newest first)</div>
@@ -6433,6 +7023,7 @@ function renderSessionModalTab() {
 
 async function previewPointer(ptr, ws, keepSessionTabs, customLabel, keepEdgeCommTab, keepErrorCtx) {
   if (!keepErrorCtx) CURRENT_ERROR_CTX = null;
+  if (!keepSessionTabs) CURRENT_SESSION_TARGET = null;
   openBottomDock();
   const preserveEdge = keepEdgeCommTab != null ? Boolean(keepEdgeCommTab) : Boolean(CURRENT_EDGE_AGG_DATA && !keepSessionTabs);
   setSessionTabsVisible(Boolean(keepSessionTabs), true, preserveEdge);
@@ -6446,6 +7037,7 @@ async function previewPointer(ptr, ws, keepSessionTabs, customLabel, keepEdgeCom
   CURRENT_MODAL_TAB = 'pointer';
   updateModalTabButtons();
   renderSessionModalTab();
+  syncTranscriptPromptBar();
 
   const qs = new URLSearchParams({ptr, workspace: ws || document.getElementById('wsFilter').value || ''});
   const r = await fetch('/api/pointer?' + qs.toString());

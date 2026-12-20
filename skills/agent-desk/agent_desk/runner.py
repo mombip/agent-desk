@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
-from .inspector import get_spawn_defaults
+from .inspector import find_vendor_cli, get_spawn_defaults
 from .protocol import parse_pointer
 from .store import DeskStore, get_home_dir
 
@@ -170,12 +170,12 @@ _NESTED_SESSION_VARS = {
 def pick_opposite_vendor(caller_vendor: str) -> str:
     v = (caller_vendor or "").lower()
     if "claude" in v:
-        return "agy" if shutil.which("agy") else "claude"
+        return "agy" if find_vendor_cli("agy") else "claude"
     if "agy" in v or "antigravity" in v or "gemini" in v:
-        return "claude" if shutil.which("claude") else "agy"
-    if shutil.which("agy"):
+        return "claude" if find_vendor_cli("claude") else "agy"
+    if find_vendor_cli("agy"):
         return "agy"
-    if shutil.which("claude"):
+    if find_vendor_cli("claude"):
         return "claude"
     return "custom"
 
@@ -453,7 +453,7 @@ def build_worker_command(
         cmd += ["--settings", json.dumps(settings_env), "--", prompt]
         return cmd, v_norm
 
-    if v == "codex" and shutil.which("codex"):
+    if v == "codex" and find_vendor_cli("codex"):
         cmd = ["codex", "exec"]
         if pm == "full":
             cmd.append("--dangerously-bypass-approvals-and-sandbox")
@@ -463,6 +463,8 @@ def build_worker_command(
         return cmd, "codex"
 
     if custom_cmd:
+        if custom_cmd.lstrip().startswith("@python "):
+            return [sys.executable, "-c", custom_cmd.lstrip()[8:]], "custom"
         return ["bash", "-lc", custom_cmd], "custom"
 
     raise ValueError(f"Unsupported or uninstalled vendor CLI: '{vendor}'")
@@ -587,11 +589,16 @@ def _extract_verdict_and_text(raw_stdout: str, vendor: str) -> Tuple[str, str, s
                 reported_errors.append(val_e)
 
     if not verdict:
+        first_nonempty = ""
         for line in text.splitlines():
             s = line.strip().lstrip("#*- ")
+            if s and not first_nonempty:
+                first_nonempty = s
             if len(s) >= 10:
                 verdict = s
                 break
+        if not verdict and first_nonempty:
+            verdict = first_nonempty
     verdict = (verdict or "Completed analysis (see artifact pointer)")[:165]
 
     # Detect worker-reported semantic blocks (e.g. `VERDICT: BLOCKED — ...`, `VERDICT: Blocked: ...`, `VERDICT: ERROR: ...`)
@@ -891,6 +898,149 @@ def prepare_worker_spec(
     return w_rec, spec_path
 
 
+def prepare_user_prompt_spec(
+    store: DeskStore,
+    *,
+    task: Dict[str, Any],
+    peer_id: str,
+    vendor: str,
+    user_prompt: str,
+    resume_session: str = "",
+    cli_resumable: bool = True,
+    prior_turns: Optional[List[Dict[str, Any]]] = None,
+    model: str = "",
+    effort: str = "",
+    readonly: Optional[bool] = None,
+    custom_cmd: str = "",
+    perm_mode: str = "",
+    allow_cmds: Any = None,
+    peer_transport: str = "headless",
+    peer_role: str = "lead",
+    keep_peer_session_id: str = "",
+) -> Tuple[Dict[str, Any], Path]:
+    """Prepare a detached CLI turn spec for a direct human prompt from the Transcript Window."""
+    task_id = task["task_id"]
+    kind = task["kind"]
+    ws = task.get("workspace") or os.getcwd()
+    ptrs = json.loads(task.get("input_ptrs_json") or "[]")
+
+    v_low = (vendor or "").lower().strip()
+    v_key = "agy" if v_low in ("antigravity", "agy", "gemini") else ("claude" if "claude" in v_low else v_low)
+    s_defs = get_spawn_defaults(store.home_dir).get(v_key) or {}
+    if not model and s_defs.get("model"):
+        model = str(s_defs["model"])
+    if not effort and s_defs.get("effort"):
+        effort = str(s_defs["effort"])
+    eff_perm = (perm_mode or str(s_defs.get("perm_mode") or "auto")).strip().lower()
+    is_readonly = (eff_perm == "readonly") if readonly is None else bool(readonly)
+
+    merged_allow_cmds = normalize_allow_tokens(s_defs.get("allow_cmds"))
+    for tok in normalize_allow_tokens(allow_cmds):
+        if tok not in merged_allow_cmds:
+            merged_allow_cmds.append(tok)
+
+    eff_resume = resume_session if cli_resumable else ""
+    prompt_parts: List[str] = []
+    if not eff_resume and prior_turns:
+        ctx_lines = ["[RECENT TRANSCRIPT CONTEXT]:"]
+        for trn in prior_turns[-6:]:
+            role_lbl = str(trn.get("role") or "turn").upper()
+            snippet = " ".join(str(trn.get("text") or "").split())[:420]
+            if snippet:
+                ctx_lines.append(f"- {role_lbl}: {snippet}")
+        if len(ctx_lines) > 1:
+            prompt_parts.append("\n".join(ctx_lines))
+            prompt_parts.append("[USER PROMPT]:")
+
+    prompt_parts.append(user_prompt.strip())
+    if ptrs:
+        prompt_parts.append(f"Referenced pointers / files: {', '.join(ptrs)}")
+    full_prompt = "\n\n".join(prompt_parts)
+
+    extra_dirs = extract_extra_dirs(ws, ptrs, notes=user_prompt)
+    worker_id = f"W-{task_id}-{int(time.time() * 10) % 1000000}"
+    cmd, v_norm = build_worker_command(
+        vendor=v_key if v_key != "custom" else (vendor or "custom"),
+        prompt=full_prompt,
+        workspace=ws,
+        readonly=is_readonly,
+        model=model,
+        effort=effort,
+        resume_session=eff_resume,
+        peer_id=peer_id,
+        home_dir=str(store.home_dir),
+        custom_cmd=custom_cmd,
+        extra_dirs=extra_dirs,
+        perm_mode=eff_perm,
+        allow_cmds=merged_allow_cmds,
+    )
+
+    log_path = store.workers_dir / f"{worker_id}.log"
+    artifact_path = store.artifacts_dir / f"{task_id}-user-response-{v_norm}.md"
+    spec_path = store.workers_dir / f"{worker_id}.spec.json"
+
+    effective_model_label = (
+        f"{model}-{effort}"
+        if (
+            v_norm == "agy"
+            and model
+            and effort
+            and not model.endswith(("-low", "-medium", "-high", "-xhigh", "-max"))
+            and "orchestrator" not in model
+        )
+        else (f"{model} ({effort})" if model and effort else model)
+    )
+
+    store.upsert_peer(
+        peer_id=peer_id,
+        vendor="antigravity" if (v_low == "antigravity" and peer_transport != "headless") else v_norm,
+        role=peer_role or "lead",
+        transport=peer_transport or "headless",
+        session_id=keep_peer_session_id or eff_resume,
+        cwd=ws,
+        model=effective_model_label,
+        status="running",
+    )
+    store.update_task(task_id, status="running", assignee_peer=peer_id, actor_peer="user")
+    w_rec = store.upsert_worker(
+        worker_id=worker_id,
+        task_id=task_id,
+        vendor=v_norm,
+        peer_id=peer_id,
+        session_ref=eff_resume,
+        cmd=cmd,
+        cwd=ws,
+        log_path=str(log_path),
+        artifact_path=str(artifact_path),
+        status="starting",
+    )
+
+    spec_data = {
+        "home_dir": str(store.home_dir),
+        "worker_id": worker_id,
+        "task_id": task_id,
+        "task_title": task["title"],
+        "kind": kind,
+        "vendor": v_norm,
+        "peer_vendor": "antigravity" if (v_low == "antigravity" and peer_transport != "headless") else v_norm,
+        "peer_id": peer_id,
+        "peer_transport": peer_transport or "headless",
+        "peer_role": peer_role or "lead",
+        "keep_peer_session_id": keep_peer_session_id,
+        "caller_peer": "user",
+        "is_user_prompt": True,
+        "raw_user_prompt": user_prompt,
+        "resume_session": eff_resume,
+        "model": effective_model_label or model,
+        "workspace": ws,
+        "cmd": cmd,
+        "log_path": str(log_path),
+        "artifact_path": str(artifact_path),
+    }
+    spec_path.write_text(json.dumps(spec_data, ensure_ascii=False, indent=2), encoding="utf-8")
+    return w_rec, spec_path
+
+
 def _popen_detach_kwargs(detached: bool = True) -> Dict[str, Any]:
     if os.name == "nt":
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -904,15 +1054,14 @@ def _resolve_exec_cmd(cmd: List[str]) -> List[str]:
     if not cmd:
         return cmd
     out = list(cmd)
-    if os.name == "nt":
-        if out[0] == "bash":
-            git_bash = Path(r"C:\Program Files\Git\bin\bash.exe")
-            if git_bash.is_file():
-                out[0] = str(git_bash)
-                return out
-        resolved = shutil.which(out[0])
-        if resolved:
-            out[0] = resolved
+    if os.name == "nt" and out[0] == "bash":
+        git_bash = Path(r"C:\Program Files\Git\bin\bash.exe")
+        if git_bash.is_file():
+            out[0] = str(git_bash)
+            return out
+    resolved = find_vendor_cli(out[0]) or shutil.which(out[0])
+    if resolved:
+        out[0] = resolved
     return out
 
 
@@ -976,7 +1125,13 @@ def execute_worker_spec(spec_path: Path) -> int:
     task_id = spec["task_id"]
     kind = spec["kind"]
     v_norm = spec["vendor"]
+    peer_vendor = str(spec.get("peer_vendor") or v_norm)
     peer_id = spec["peer_id"]
+    peer_transport = str(spec.get("peer_transport") or "headless")
+    peer_role = str(spec.get("peer_role") or kind)
+    keep_peer_session_id = str(spec.get("keep_peer_session_id") or "")
+    is_user_prompt = bool(spec.get("is_user_prompt"))
+    raw_user_prompt = str(spec.get("raw_user_prompt") or "")
     caller_peer = spec["caller_peer"]
     resume_session = spec.get("resume_session") or ""
     model = spec.get("model") or ""
@@ -1011,10 +1166,10 @@ def execute_worker_spec(spec_path: Path) -> int:
             )
             store.upsert_peer(
                 peer_id=peer_id,
-                vendor=v_norm,
-                role=kind,
-                transport="headless",
-                pid=proc.pid,
+                vendor=peer_vendor,
+                role=peer_role,
+                transport=peer_transport,
+                pid=proc.pid if peer_transport == "headless" else 0,
                 cwd=ws,
                 model=model,
                 status="running",
@@ -1051,15 +1206,27 @@ def execute_worker_spec(spec_path: Path) -> int:
 
     diag_section = ("\n".join(diag_header_lines) + "\n---\n\n") if diag_header_lines else ""
 
-    artifact_path.write_text(
-        f"# {task_id} · {kind.upper()} ({v_norm})\n\n"
-        f"- **Task**: {spec['task_title']}\n"
-        f"- **Verdict**: {verdict}\n"
-        f"- **Exit Code**: `{rc}`\n"
-        f"- **Session Ref**: `{eff_session or '-'}`\n\n"
-        f"---\n\n{diag_section}{body_md or raw_out}\n",
-        encoding="utf-8",
-    )
+    if is_user_prompt:
+        artifact_path.write_text(
+            f"# {task_id} · USER PROMPT & RESPONSE ({v_norm})\n\n"
+            f"- **Agent**: `@{peer_id}`\n"
+            f"- **Summary**: {verdict}\n"
+            f"- **Exit Code**: `{rc}`\n"
+            f"- **Session Ref**: `{eff_session or '-'}`\n\n"
+            f"## User Prompt\n\n{raw_user_prompt}\n\n"
+            f"## Agent Response\n\n{diag_section}{body_md or raw_out}\n",
+            encoding="utf-8",
+        )
+    else:
+        artifact_path.write_text(
+            f"# {task_id} · {kind.upper()} ({v_norm})\n\n"
+            f"- **Task**: {spec['task_title']}\n"
+            f"- **Verdict**: {verdict}\n"
+            f"- **Exit Code**: `{rc}`\n"
+            f"- **Session Ref**: `{eff_session or '-'}`\n\n"
+            f"---\n\n{diag_section}{body_md or raw_out}\n",
+            encoding="utf-8",
+        )
 
     ok_run = (rc == 0) and (not had_err)
     fin_status = "done" if ok_run else ("blocked" if had_err and rc == 0 else "failed")
@@ -1084,17 +1251,17 @@ def execute_worker_spec(spec_path: Path) -> int:
     )
     store.upsert_peer(
         peer_id=peer_id,
-        vendor=v_norm,
-        role=kind,
-        transport="headless",
-        session_id=eff_session,
+        vendor=peer_vendor,
+        role=peer_role,
+        transport=peer_transport,
+        session_id=keep_peer_session_id or eff_session,
         cwd=ws,
         model=model,
         status="idle",
     )
     store.update_task(
         task_id,
-        status="review" if (ok_run and kind != "implement") else fin_status,
+        status=("done" if is_user_prompt else ("review" if kind != "implement" else fin_status)) if ok_run else fin_status,
         result_ptr=str(artifact_path),
         verdict=verdict,
         check_status=chk_badge,

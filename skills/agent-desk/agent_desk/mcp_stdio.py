@@ -54,8 +54,8 @@ TOOLS_SCHEMA = [
             "type": "object",
             "properties": {
                 "peer": {"type": "string"},
-                "to": {"type": "string", "description": "@peer_id or @all"},
-                "kind": {"type": "string", "enum": ["DISPATCH", "CONTRACT", "BLOCKED", "VERDICT", "DONE", "QUESTION", "ANSWER", "HANDOFF"]},
+                "to": {"type": "string", "description": "@peer_id, @user, or @all"},
+                "kind": {"type": "string", "enum": ["DISPATCH", "CONTRACT", "BLOCKED", "VERDICT", "DONE", "RESPONSE", "QUESTION", "ANSWER", "HANDOFF"]},
                 "msg": {"type": "string", "description": "<=180 chars; use ptr for files/reports"},
                 "task_id": {"type": "string"},
                 "ptr": {"type": "string"},

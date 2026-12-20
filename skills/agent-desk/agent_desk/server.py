@@ -31,11 +31,15 @@ from .inspector import (
     collect_agent_activities,
     detect_git_dirty_and_conflicts,
     discover_local_sessions,
+    extract_artifact_section,
+    find_antigravity_transcript_with_surface,
+    find_vendor_cli,
     get_model_catalog,
     inspect_session_detail,
     pid_alive,
     read_pointer_preview,
     resolve_initiator_aliases,
+    sanitize_peer_handle,
     save_spawn_defaults,
 )
 from .protocol import ProtocolError
@@ -44,6 +48,7 @@ from .runner import (
     launch_detached_supervisor,
     list_reusable_workers,
     pick_opposite_vendor,
+    prepare_user_prompt_spec,
     prepare_worker_spec,
     resolve_reusable_worker,
     spawn_delegated_worker,
@@ -374,22 +379,136 @@ def build_handler(store: DeskStore, service_meta: Dict[str, Any], ui_secret: str
                 vendor = (qs.get("vendor") or [""])[0]
                 pid = int((qs.get("pid") or ["0"])[0] or 0)
                 worker_id = (qs.get("worker_id") or [""])[0]
+                peer_id = (qs.get("peer_id") or [""])[0].lstrip("@")
 
-                detail = inspect_session_detail(sid, vendor=vendor, pid=pid) if sid or pid else {}
+                all_peers = store.list_peers()
+                all_workers = store.list_workers(limit=80)
+                peer_rec = None
+                if peer_id:
+                    peer_rec = next((p for p in all_peers if p["peer_id"] == peer_id), None)
+                if peer_rec is None and sid:
+                    peer_rec = next((p for p in all_peers if p.get("session_id") == sid), None)
+                if peer_rec is not None:
+                    peer_id = peer_id or str(peer_rec["peer_id"])
+                    sid = sid or str(peer_rec.get("session_id") or "")
+                    vendor = vendor or str(peer_rec.get("vendor") or "")
+                    pid = pid or int(peer_rec.get("pid") or 0)
+
+                w = None
                 if worker_id:
-                    w_matches = [w for w in store.list_workers(limit=80) if w["worker_id"] == worker_id]
-                    if w_matches:
-                        w = w_matches[0]
-                        detail["worker"] = w
-                        lp = Path(w["log_path"]) if w.get("log_path") else None
-                        ap = Path(w["artifact_path"]) if w.get("artifact_path") else None
-                        if lp and lp.exists():
-                            detail["worker_log"] = lp.read_text(encoding="utf-8", errors="replace")[-6000:]
-                        if ap and ap.exists():
-                            detail["final_response"] = ap.read_text(encoding="utf-8", errors="replace")[:5000]
-                        if w.get("pid"):
-                            from .inspector import read_proc_resources
-                            detail["resources"] = read_proc_resources(int(w["pid"]))
+                    w = next((wk for wk in all_workers if wk["worker_id"] == worker_id), None)
+                if w is None and peer_id:
+                    w = next((wk for wk in all_workers if wk.get("peer_id") == peer_id), None)
+                if w is None and sid:
+                    w = next((wk for wk in all_workers if wk.get("session_ref") == sid), None)
+                if w is not None and not peer_id:
+                    peer_id = str(w.get("peer_id") or "")
+                if w is not None and not sid and w.get("session_ref"):
+                    sid = str(w["session_ref"])
+                if w is not None and not vendor and w.get("vendor"):
+                    vendor = str(w["vendor"])
+
+                detail = inspect_session_detail(sid, vendor=vendor, pid=pid) if (sid or pid or vendor) else {}
+                if w is not None:
+                    detail["worker"] = w
+                    lp = Path(w["log_path"]) if w.get("log_path") else None
+                    ap = Path(w["artifact_path"]) if w.get("artifact_path") else None
+                    if lp and lp.exists():
+                        detail["worker_log"] = lp.read_text(encoding="utf-8", errors="replace")[-6000:]
+                    if ap and ap.exists():
+                        art_txt = ap.read_text(encoding="utf-8", errors="replace")
+                        if "## Agent Response" in art_txt:
+                            detail["final_response"] = art_txt.split("## Agent Response", 1)[1].strip()[:5000]
+                        else:
+                            detail["final_response"] = art_txt[:5000]
+                    if w.get("pid"):
+                        from .inspector import read_proc_resources
+                        detail["resources"] = read_proc_resources(int(w["pid"]))
+
+                ws_ctx = str((peer_rec or {}).get("cwd") or (w or {}).get("cwd") or detail.get("cwd") or "")
+                detail["peer_id"] = peer_id
+                detail["workspace"] = ws_ctx
+
+                # Merge direct User <-> Agent prompt/response turns from Agent Desk board
+                user_interactions = []
+                active_prompts = []
+                if peer_id:
+                    all_tasks = store.list_tasks()
+                    active_prompts = [
+                        t for t in all_tasks
+                        if t.get("assignee_peer") == peer_id
+                        and t.get("creator_peer") in ("user", "human", "desk-ui")
+                        and t.get("status") in ("running", "queued")
+                    ]
+                    raw_msgs = list(reversed(store.list_messages(limit=140)))
+                    existing_turns = list(detail.get("recent_turns") or [])
+                    for m in raw_msgs:
+                        fp = str(m.get("from_peer") or "").lstrip("@")
+                        tp_peer = str(m.get("to_peer") or "").lstrip("@")
+                        if fp in ("user", "human", "desk-ui") and tp_peer == peer_id:
+                            t_role = "user"
+                            sec_name = "User Prompt"
+                        elif fp == peer_id and tp_peer in ("user", "human", "desk-ui"):
+                            t_role = "assistant"
+                            sec_name = "Agent Response"
+                        else:
+                            continue
+                        full_txt = extract_artifact_section(str(m.get("ptr") or ""), sec_name, workspace=ws_ctx)
+                        if not full_txt:
+                            full_txt = str(m.get("summary") or "").strip()
+                        if not full_txt:
+                            continue
+                        ts_iso = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(float(m.get("created_at") or time.time())))
+                        ui_item = {
+                            "role": t_role,
+                            "timestamp": ts_iso,
+                            "created_at": m.get("created_at") or 0,
+                            "text": full_txt[:2400],
+                            "kind": m.get("kind") or "",
+                            "task_id": m.get("task_id") or "",
+                            "msg_id": m.get("msg_id") or 0,
+                            "ptr": m.get("ptr") or "-",
+                            "via_desk": True,
+                        }
+                        user_interactions.append(ui_item)
+                        probe = " ".join(full_txt.split())[:72]
+                        already_in = any(
+                            trn.get("role") == t_role and probe and probe in " ".join(str(trn.get("text") or "").split())
+                            for trn in existing_turns
+                        )
+                        if not already_in:
+                            existing_turns.append(ui_item)
+                        if t_role == "assistant" and (
+                            not detail.get("final_response")
+                            or float(m.get("created_at") or 0) >= float(detail.get("updated_at") or 0) - 1.0
+                        ):
+                            detail["final_response"] = full_txt[:3200]
+                    detail["recent_turns"] = existing_turns[-18:]
+
+                worker_running = bool(
+                    peer_id
+                    and any(
+                        wk.get("peer_id") == peer_id and wk.get("status") in ("running", "starting")
+                        for wk in all_workers
+                    )
+                )
+                eff_v = str(detail.get("vendor") or vendor or "").lower()
+                surface = str(detail.get("surface") or "")
+                has_custom = bool(w and w.get("vendor") == "custom")
+                v_bin_key = "agy" if eff_v in ("antigravity", "agy", "gemini") else ("claude" if "claude" in eff_v else eff_v)
+                if worker_running:
+                    rec_delivery = "inbox"
+                elif eff_v in ("antigravity", "agy") and sid and surface in ("antigravity", "antigravity-ide"):
+                    rec_delivery = "inbox"
+                elif has_custom or (v_bin_key and find_vendor_cli(v_bin_key)):
+                    rec_delivery = "cli"
+                else:
+                    rec_delivery = "inbox"
+
+                detail["user_interactions"] = user_interactions
+                detail["active_user_prompts"] = active_prompts
+                detail["is_running"] = bool(worker_running or active_prompts)
+                detail["recommended_delivery"] = rec_delivery
                 return self._send_json({"ok": True, "detail": detail})
 
             if path == "/api/pointer":
@@ -450,16 +569,264 @@ def build_handler(store: DeskStore, service_meta: Dict[str, Any], ui_secret: str
                     return self._send_json({"ok": True, "peer": peer})
 
                 if path == "/api/messages/send":
+                    sender_id = str(body.get("from_peer") or "peer").lstrip("@")
+                    target_raw = str(body["to_peer"])
+                    msg_kind = str(body.get("kind") or "HANDOFF").strip().upper()
+                    if sender_id in ("user", "human") or msg_kind == "PROMPT":
+                        provided_sec = self.headers.get("X-Desk-Human-Token") or str(body.get("ui_secret") or "")
+                        if not secrets.compare_digest(provided_sec, ui_secret):
+                            return self._send_json(
+                                {
+                                    "ok": False,
+                                    "error": "ERR_HUMAN_ONLY: Only the human operator can send user PROMPT messages.",
+                                },
+                                403,
+                            )
+                    msg_task_id = str(body.get("task_id") or "-")
+                    msg_ptr = str(body.get("ptr") or "-")
+                    msg_summary = str(body.get("summary") or "")
+                    if target_raw.lstrip("@") in ("user", "human", "desk-ui") and msg_kind in (
+                        "RESPONSE",
+                        "ANSWER",
+                        "VERDICT",
+                        "DONE",
+                    ):
+                        completed_t = store.complete_user_prompt_task_on_reply(
+                            actor_peer=sender_id,
+                            summary=msg_summary,
+                            ptr=msg_ptr,
+                            task_id=msg_task_id,
+                        )
+                        if completed_t and msg_task_id in ("", "-"):
+                            msg_task_id = completed_t["task_id"]
                     msg = store.send_message(
-                        from_peer=str(body.get("from_peer") or "peer").lstrip("@"),
-                        to_peer=str(body["to_peer"]),
-                        kind=str(body.get("kind") or "HANDOFF"),
-                        summary=str(body.get("summary") or ""),
-                        task_id=str(body.get("task_id") or "-"),
-                        ptr=str(body.get("ptr") or "-"),
+                        from_peer=sender_id,
+                        to_peer=target_raw,
+                        kind=msg_kind,
+                        summary=msg_summary,
+                        task_id=msg_task_id,
+                        ptr=msg_ptr,
                         check_badge=str(body.get("check_badge") or "-"),
                     )
                     return self._send_json({"ok": True, "message": msg})
+
+                if path == "/api/session/prompt":
+                    provided_sec = self.headers.get("X-Desk-Human-Token") or str(body.get("ui_secret") or "")
+                    if not secrets.compare_digest(provided_sec, ui_secret):
+                        return self._send_json(
+                            {
+                                "ok": False,
+                                "error": "ERR_HUMAN_ONLY: User prompts require human UI authentication (or `desk prompt --human`).",
+                            },
+                            403,
+                        )
+                    raw_prompt = str(body.get("prompt") or "").strip()
+                    if not raw_prompt:
+                        return self._send_json({"ok": False, "error": "Prompt text cannot be empty."}, 400)
+
+                    req_peer = sanitize_peer_handle(str(body.get("peer_id") or ""))
+                    req_sid = str(body.get("session_id") or "").strip()
+                    req_vendor = str(body.get("vendor") or "").strip()
+                    req_wid = str(body.get("worker_id") or "").strip()
+                    req_ws = str(body.get("workspace") or "").strip()
+                    req_pid = int(body.get("pid") or 0)
+                    req_mode = str(body.get("delivery_mode") or "auto").strip().lower()
+                    if req_mode not in ("auto", "cli", "inbox"):
+                        req_mode = "auto"
+
+                    all_peers = store.list_peers()
+                    all_workers = store.list_workers(limit=80)
+                    all_tasks = store.list_tasks()
+
+                    existing_peer = None
+                    if req_peer and req_peer not in ("user", "human", "desk-ui"):
+                        existing_peer = next((p for p in all_peers if p["peer_id"] == req_peer), None)
+                    if existing_peer is None and req_sid:
+                        existing_peer = next((p for p in all_peers if p.get("session_id") == req_sid), None)
+
+                    matched_w = None
+                    if req_wid:
+                        matched_w = next((wk for wk in all_workers if wk["worker_id"] == req_wid), None)
+                    if matched_w is None and (req_peer or (existing_peer or {}).get("peer_id")):
+                        pid_lookup = req_peer or str((existing_peer or {}).get("peer_id") or "")
+                        matched_w = next((wk for wk in all_workers if wk.get("peer_id") == pid_lookup), None)
+                    if matched_w is None and req_sid:
+                        matched_w = next((wk for wk in all_workers if wk.get("session_ref") == req_sid), None)
+
+                    eff_sid = req_sid or str((existing_peer or {}).get("session_id") or (matched_w or {}).get("session_ref") or "")
+                    eff_vendor = (
+                        req_vendor
+                        or str((existing_peer or {}).get("vendor") or "")
+                        or str((matched_w or {}).get("vendor") or "")
+                        or "claude"
+                    )
+                    eff_peer_id = (
+                        (existing_peer or {}).get("peer_id")
+                        or req_peer
+                        or (matched_w or {}).get("peer_id")
+                        or (f"{'agy' if 'agy' in eff_vendor.lower() or 'antigravity' in eff_vendor.lower() else 'claude'}-{eff_sid[:8]}" if eff_sid else f"{sanitize_peer_handle(eff_vendor) or 'agent'}-session")
+                    )
+                    eff_ws = (
+                        req_ws
+                        or str((existing_peer or {}).get("cwd") or "")
+                        or str((matched_w or {}).get("cwd") or "")
+                        or os.getcwd()
+                    )
+                    eff_model = str(body.get("model") or (existing_peer or {}).get("model") or "")
+                    eff_effort = str(body.get("effort") or "")
+                    eff_perm = str(body.get("perm_mode") or "")
+                    if eff_perm == "default":
+                        eff_perm = ""
+
+                    peer_transport = str((existing_peer or {}).get("transport") or ("headless" if matched_w else "cli"))
+                    peer_role = str((existing_peer or {}).get("role") or ("worker" if matched_w else "lead"))
+
+                    # Recover custom_cmd if prompting an existing custom worker
+                    custom_cmd = str(body.get("custom_cmd") or "").strip()
+                    if not custom_cmd and matched_w and matched_w.get("vendor") == "custom":
+                        prev_t = next((t for t in all_tasks if t["task_id"] == matched_w.get("task_id")), None)
+                        if prev_t:
+                            try:
+                                custom_cmd = str(json.loads(prev_t.get("meta_json") or "{}").get("custom_cmd") or "")
+                            except Exception:
+                                pass
+                        if not custom_cmd and matched_w.get("cmd_json"):
+                            try:
+                                prev_argv = json.loads(matched_w["cmd_json"])
+                                if len(prev_argv) >= 3 and prev_argv[1] == "-c":
+                                    custom_cmd = f"@python {prev_argv[2]}"
+                                elif len(prev_argv) >= 3 and prev_argv[1] == "-lc":
+                                    custom_cmd = str(prev_argv[2])
+                            except Exception:
+                                pass
+                        if custom_cmd:
+                            eff_vendor = "custom"
+
+                    worker_running = any(
+                        wk.get("peer_id") == eff_peer_id and wk.get("status") in ("running", "starting")
+                        for wk in all_workers
+                    )
+                    v_low = eff_vendor.lower().strip()
+                    _, agy_surface = find_antigravity_transcript_with_surface(eff_sid) if ("agy" in v_low or "antigravity" in v_low) and eff_sid else (None, "")
+                    cli_resumable = True
+                    if ("agy" in v_low or "antigravity" in v_low) and eff_sid and agy_surface in ("antigravity", "antigravity-ide"):
+                        cli_resumable = False
+
+                    v_bin_key = "agy" if v_low in ("antigravity", "agy", "gemini") else ("claude" if "claude" in v_low else v_low)
+                    cli_available = bool(custom_cmd or (v_bin_key and find_vendor_cli(v_bin_key)))
+
+                    if req_mode == "auto":
+                        if worker_running or (not cli_resumable) or (not cli_available):
+                            eff_delivery = "inbox"
+                        else:
+                            eff_delivery = "cli"
+                    else:
+                        eff_delivery = req_mode
+                        if eff_delivery == "cli" and not cli_available:
+                            return self._send_json(
+                                {
+                                    "ok": False,
+                                    "error": f"CLI binary for '{eff_vendor}' was not found on PATH; switch delivery to 'Live Inbox' or install '{v_bin_key}'.",
+                                },
+                                422,
+                            )
+
+                    raw_ptrs = body.get("input_ptrs")
+                    if isinstance(raw_ptrs, list):
+                        in_ptrs = [str(x).strip() for x in raw_ptrs if str(x).strip() and str(x).strip() != "-"]
+                    elif body.get("ptr") and str(body.get("ptr")).strip() != "-":
+                        in_ptrs = [s.strip() for s in str(body["ptr"]).split(",") if s.strip()]
+                    else:
+                        in_ptrs = []
+
+                    # Always register/adopt target peer so it appears immediately on board & graphs
+                    store.upsert_peer(
+                        peer_id=eff_peer_id,
+                        vendor=eff_vendor,
+                        role=peer_role,
+                        transport=peer_transport,
+                        session_id=eff_sid,
+                        pid=req_pid or int((existing_peer or {}).get("pid") or 0),
+                        cwd=eff_ws,
+                        model=eff_model,
+                        status="running" if eff_delivery == "cli" else (str((existing_peer or {}).get("status") or "active")),
+                    )
+
+                    one_line_title = " ".join(raw_prompt.split())[:120]
+                    task = store.create_task(
+                        kind=str(body.get("kind") or ("implement" if eff_perm == "full" else "research")),
+                        title=one_line_title,
+                        creator_peer="user",
+                        assignee_peer=eff_peer_id,
+                        workspace=eff_ws,
+                        input_ptrs=in_ptrs,
+                        emit_dispatch_msg=False,
+                        meta={
+                            "user_prompt": True,
+                            "delivery": eff_delivery,
+                            "raw_prompt": raw_prompt,
+                            "to_vendor": eff_vendor,
+                            "perm_mode": eff_perm,
+                            "custom_cmd": custom_cmd,
+                        },
+                    )
+                    prompt_msg = store.send_message(
+                        from_peer="user",
+                        to_peer=eff_peer_id,
+                        kind="PROMPT",
+                        task_id=task["task_id"],
+                        ptr=",".join(in_ptrs) if in_ptrs else "-",
+                        check_badge=f"prompt:{eff_delivery}",
+                        summary=raw_prompt,
+                    )
+
+                    if eff_delivery == "inbox":
+                        return self._send_json(
+                            {
+                                "ok": True,
+                                "delivery": "inbox",
+                                "peer_id": eff_peer_id,
+                                "task": task,
+                                "message": prompt_msg,
+                            }
+                        )
+
+                    prior_turns = []
+                    if not cli_resumable and eff_sid:
+                        prior_turns = list(inspect_session_detail(eff_sid, vendor=eff_vendor).get("recent_turns") or [])[-6:]
+
+                    worker, spec_path = prepare_user_prompt_spec(
+                        store,
+                        task=task,
+                        peer_id=eff_peer_id,
+                        vendor="custom" if custom_cmd else eff_vendor,
+                        user_prompt=raw_prompt,
+                        resume_session=eff_sid,
+                        cli_resumable=cli_resumable,
+                        prior_turns=prior_turns,
+                        model=eff_model,
+                        effort=eff_effort,
+                        readonly=body.get("readonly"),
+                        custom_cmd=custom_cmd,
+                        perm_mode=eff_perm,
+                        allow_cmds=body.get("allow_cmds") or "",
+                        peer_transport=peer_transport,
+                        peer_role=peer_role,
+                        keep_peer_session_id=eff_sid if not cli_resumable else "",
+                    )
+                    if not body.get("defer_launch"):
+                        launch_detached_supervisor(spec_path, store.home_dir, eff_peer_id)
+                    return self._send_json(
+                        {
+                            "ok": True,
+                            "delivery": "cli",
+                            "peer_id": eff_peer_id,
+                            "task": task,
+                            "worker": worker,
+                            "message": prompt_msg,
+                            "spec_path": str(spec_path),
+                        }
+                    )
 
                 if path == "/api/tasks/create":
                     task = store.create_task(

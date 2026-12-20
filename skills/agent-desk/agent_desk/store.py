@@ -441,11 +441,20 @@ class DeskStore:
 
         target = notify_peer or updated["creator_peer"]
         if target and target != actor_peer and status in ("done", "review", "blocked", "failed"):
-            msg_kind = (
-                "VERDICT"
-                if updated["kind"] in ("critique", "hole_hunt", "code_review", "research", "ideate") and status in ("done", "review")
-                else ("DONE" if status == "done" else "BLOCKED")
-            )
+            tmeta: Dict[str, Any] = {}
+            try:
+                tmeta = json.loads(updated.get("meta_json") or "{}")
+            except Exception:
+                tmeta = {}
+            is_user_prompt = bool(tmeta.get("user_prompt"))
+            if is_user_prompt and status in ("done", "review"):
+                msg_kind = "RESPONSE"
+            else:
+                msg_kind = (
+                    "VERDICT"
+                    if updated["kind"] in ("critique", "hole_hunt", "code_review", "research", "ideate") and status in ("done", "review")
+                    else ("DONE" if status == "done" else "BLOCKED")
+                )
             self.send_message(
                 from_peer=actor_peer,
                 to_peer=target,
@@ -485,6 +494,65 @@ class DeskStore:
         try:
             r = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
             return dict(r) if r else None
+        finally:
+            conn.close()
+
+    def complete_user_prompt_task_on_reply(
+        self,
+        *,
+        actor_peer: str,
+        summary: str,
+        ptr: str = "-",
+        task_id: str = "-",
+    ) -> Optional[Dict[str, Any]]:
+        """Mark an open user_prompt task done when a live session replies directly to @user."""
+        clean_actor = actor_peer.lstrip("@")
+        now = time.time()
+        conn = self._connect()
+        try:
+            row = None
+            if task_id and task_id != "-":
+                cand = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+                if cand and cand["status"] in ("running", "queued", "needs_user"):
+                    row = cand
+            if row is None:
+                cands = conn.execute(
+                    """
+                    SELECT * FROM tasks
+                    WHERE assignee_peer = ? AND creator_peer IN ('user', 'human', 'desk-ui')
+                      AND status IN ('running', 'queued', 'needs_user')
+                    ORDER BY created_at DESC LIMIT 5
+                    """,
+                    (clean_actor,),
+                ).fetchall()
+                for c in cands:
+                    try:
+                        md = json.loads(c["meta_json"] or "{}")
+                    except Exception:
+                        md = {}
+                    if md.get("user_prompt") or c["creator_peer"] == "user":
+                        row = c
+                        break
+            if row is None:
+                return None
+            tid = row["task_id"]
+            roundtrip_s = round(max(0.0, now - float(row["created_at"] or now)), 3)
+            res_ptr = ptr if (ptr and ptr != "-") else (row["result_ptr"] or "")
+            conn.execute(
+                """
+                UPDATE tasks SET
+                    status = 'done',
+                    result_ptr = ?,
+                    verdict = ?,
+                    check_status = 'ok',
+                    updated_at = ?,
+                    done_at = ?,
+                    roundtrip_s = ?
+                WHERE task_id = ?
+                """,
+                (res_ptr, (summary or "").strip()[:240], now, now, roundtrip_s, tid),
+            )
+            return dict(conn.execute("SELECT * FROM tasks WHERE task_id = ?", (tid,)).fetchone())
         finally:
             conn.close()
 

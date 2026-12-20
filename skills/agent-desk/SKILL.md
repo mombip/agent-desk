@@ -167,11 +167,12 @@ $DESK gate --as ag-lead --task T-002 \
 ```
 *(Unanswered gates fail closed after timeout; only the human UI or `desk gate-resolve --human` can resolve them.)*
 
-### 5. Monitor Dashboard & Session Inspection
-Print or open the JetBrains Darcula-Darker live monitor (`Comm Overhead %`, `Signal Ratio`, `Needs-User` gate bar, conflict radar, and `SessionPreviewModal` on double-click):
+### 5. Monitor Dashboard, Transcript User Prompt & Session Inspection
+Print or open the JetBrains Darcula-Darker live monitor (`Comm Overhead %`, `Signal Ratio`, `Needs-User` gate bar, conflict radar, `USER INPUT` graph node with `PROMPT` + `RESPONSE` arrows, and docked Transcript Window with live user prompt box):
 ```bash
 $DESK status
 $DESK ui
+$DESK prompt --to @cl-lead --msg "Summarize current lock invariants" --human
 $DESK pointer src/auth/token.py#L15-45
 ```
 

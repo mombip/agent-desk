@@ -59,9 +59,61 @@ def pid_alive(pid: int) -> bool:
         return False
 
 
+def find_vendor_cli(binary_name: str) -> Optional[str]:
+    """Locate vendor CLI (`agy`, `claude`, `codex`), probing Windows/user bin paths when off PATH."""
+    found = shutil.which(binary_name)
+    if found:
+        return found
+    home = Path.home()
+    candidates: List[Path] = []
+    if os.name == "nt":
+        local_app = Path(os.environ.get("LOCALAPPDATA") or (home / "AppData" / "Local"))
+        if binary_name == "agy":
+            candidates.extend(
+                [
+                    local_app / "agy" / "bin" / "agy.exe",
+                    local_app / "Programs" / "agy" / "bin" / "agy.exe",
+                    home / ".local" / "bin" / "agy.exe",
+                    home / ".local" / "bin" / "agy.cmd",
+                ]
+            )
+        elif binary_name == "claude":
+            candidates.extend(
+                [
+                    home / ".local" / "bin" / "claude.exe",
+                    home / ".local" / "bin" / "claude.cmd",
+                    local_app / "Programs" / "claude" / "claude.exe",
+                ]
+            )
+        else:
+            candidates.append(home / ".local" / "bin" / f"{binary_name}.exe")
+    else:
+        candidates.append(home / ".local" / "bin" / binary_name)
+
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return str(cand)
+        except OSError:
+            continue
+    return None
+
+
 def read_proc_resources(pid: int) -> Dict[str, Any]:
-    """Read CPU, RSS RAM (MB), state, threads, and CWD from /proc/<pid> on Linux."""
-    if pid <= 0 or not Path(f"/proc/{pid}").exists():
+    """Read CPU, RSS RAM (MB), state, threads, and CWD from /proc/<pid> on Linux (with Windows liveness support)."""
+    if pid <= 0:
+        return {"alive": False, "pid": pid, "rss_mb": 0.0, "cpu_s": 0.0, "threads": 0, "state": "exited"}
+    if os.name == "nt":
+        alive = pid_alive(pid)
+        return {
+            "alive": alive,
+            "pid": pid,
+            "rss_mb": 0.0,
+            "cpu_s": 0.0,
+            "threads": 1 if alive else 0,
+            "state": "running" if alive else "exited",
+        }
+    if not Path(f"/proc/{pid}").exists():
         return {"alive": False, "pid": pid, "rss_mb": 0.0, "cpu_s": 0.0, "threads": 0, "state": "exited"}
     info: Dict[str, Any] = {"alive": True, "pid": pid, "rss_mb": 0.0, "cpu_s": 0.0, "threads": 1, "state": "S"}
     try:
@@ -469,16 +521,20 @@ def resolve_initiator_aliases(
     return aliases
 
 
-def find_antigravity_transcript(session_id: str) -> Optional[str]:
+def find_antigravity_transcript_with_surface(session_id: str) -> Tuple[Optional[str], str]:
     if not session_id:
-        return None
+        return None, ""
     for root in ("antigravity", "antigravity-cli", "antigravity-ide"):
         cand = os.path.expanduser(
             f"~/.gemini/{root}/brain/{session_id}/.system_generated/logs/transcript.jsonl"
         )
         if os.path.exists(cand):
-            return cand
-    return None
+            return cand, root
+    return None, ""
+
+
+def find_antigravity_transcript(session_id: str) -> Optional[str]:
+    return find_antigravity_transcript_with_surface(session_id)[0]
 
 
 def discover_local_sessions(max_recent: int = 16) -> List[Dict[str, Any]]:
@@ -590,13 +646,15 @@ def discover_local_sessions(max_recent: int = 16) -> List[Dict[str, Any]]:
 def inspect_session_detail(session_id: str, vendor: str = "", pid: int = 0) -> Dict[str, Any]:
     """Full inspection payload for SessionPreviewModal (transcript slice, final answer, commands, bg tasks, resources)."""
     tp = None
+    surface = ""
     parsed: Dict[str, Any] = {}
     if vendor == "claude" or not vendor:
         tp = find_claude_transcript(session_id)
         if tp:
+            surface = "claude-cli"
             parsed = _cache_get_or_parse(tp, parse_claude_transcript)
-    if not tp and (vendor == "antigravity" or not vendor):
-        tp = find_antigravity_transcript(session_id)
+    if not tp and (vendor in ("antigravity", "agy") or not vendor):
+        tp, surface = find_antigravity_transcript_with_surface(session_id)
         if tp:
             parsed = _cache_get_or_parse(tp, parse_antigravity_transcript)
 
@@ -613,9 +671,19 @@ def inspect_session_detail(session_id: str, vendor: str = "", pid: int = 0) -> D
 
     proc = read_proc_resources(pid) if pid > 0 else {"alive": False, "pid": 0, "rss_mb": 0.0, "cpu_s": 0.0}
     mtime = os.path.getmtime(tp) if tp and os.path.exists(tp) else 0.0
+    eff_vendor = parsed.get("vendor") or vendor or "unknown"
+    if eff_vendor in ("antigravity", "agy"):
+        cli_resumable = (not session_id) or (surface == "antigravity-cli")
+    elif eff_vendor == "claude":
+        cli_resumable = True
+    else:
+        cli_resumable = not bool(session_id)
+
     return {
         "session_id": session_id,
-        "vendor": parsed.get("vendor") or vendor or "unknown",
+        "vendor": eff_vendor,
+        "surface": surface,
+        "cli_resumable": cli_resumable,
         "transcript_path": tp or "",
         "updated_at": mtime,
         "quiet_for_s": round(max(0.0, time.time() - mtime), 1) if mtime else None,
@@ -833,7 +901,8 @@ def collect_agent_activities(
             if not tp:
                 tp = find_claude_transcript(sid) or find_antigravity_transcript(sid)
             if tp:
-                parser = parse_claude_transcript if tp.endswith(".jsonl") and "/.claude/" in tp else parse_antigravity_transcript
+                norm_tp = tp.replace("\\", "/")
+                parser = parse_claude_transcript if norm_tp.endswith(".jsonl") and "/.claude/" in norm_tp else parse_antigravity_transcript
                 td = _cache_get_or_parse(tp, parser)
                 tok_total = max(tok_total, int(td.get("total_tokens") or 0))
                 cache_pct = float(td.get("cache_hit_pct") or 0.0)
@@ -952,7 +1021,7 @@ def _discover_agy_families(cache_file: Path) -> Tuple[List[Dict[str, Any]], List
     slugs: List[str] = []
     labels: Dict[str, str] = {}
     try:
-        agy_bin = shutil.which("agy") or "agy"
+        agy_bin = find_vendor_cli("agy") or "agy"
         res = subprocess.run(
             [agy_bin, "models"],
             capture_output=True,
@@ -1139,6 +1208,39 @@ def get_model_catalog(home_dir: Path) -> Dict[str, Any]:
             },
         },
     }
+
+
+def extract_artifact_section(ptr: str, section_heading: str = "", workspace: str = "") -> str:
+    """Extract clean text body from an auto-spilled message or prompt/response artifact pointer."""
+    if not ptr or ptr == "-":
+        return ""
+    for part in str(ptr).split(","):
+        raw_path, _, _ = parse_pointer(part.strip())
+        if not raw_path or raw_path == "-":
+            continue
+        cand = Path(raw_path).expanduser()
+        if not cand.is_absolute() and workspace:
+            cand = Path(workspace) / cand
+        try:
+            cand = cand.resolve()
+        except Exception:
+            continue
+        if not cand.is_file() or cand.suffix.lower() != ".md":
+            continue
+        try:
+            txt = cand.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            continue
+        if section_heading and f"## {section_heading}" in txt:
+            chunk = txt.split(f"## {section_heading}", 1)[1]
+            if "\n## " in chunk:
+                chunk = chunk.split("\n## ", 1)[0]
+            return chunk.strip()
+        if "## Full Payload" in txt:
+            return txt.split("## Full Payload", 1)[1].strip()
+        if "## Agent Response" in txt and section_heading != "User Prompt":
+            return txt.split("## Agent Response", 1)[1].strip()
+    return ""
 
 
 def read_pointer_preview(ptr: str, workspace: str = "") -> Dict[str, Any]:
