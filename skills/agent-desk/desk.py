@@ -29,7 +29,7 @@ from agent_desk.inspector import detect_connecting_session, extract_artifact_sec
 from agent_desk.mcp_stdio import run_mcp_stdio  # noqa: E402
 from agent_desk.notifier import notify_action_needed  # noqa: E402
 from agent_desk.runner import launch_detached_supervisor  # noqa: E402
-from agent_desk.server import ensure_service, local_http_json, read_service_info  # noqa: E402
+from agent_desk.server import DEFAULT_BASE_PORT, ensure_service, local_http_json, read_service_info, run_daemon  # noqa: E402
 from agent_desk.store import DeskStore, get_home_dir  # noqa: E402
 
 
@@ -314,6 +314,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("status", help="Auto-start daemon if needed & show summary + Comm Efficiency")
     sub.add_parser("restart", help="Restart the background Agent Desk daemon cleanly")
+    p_srv = sub.add_parser("serve", help="Run the Agent Desk HTTP daemon in the foreground")
+    p_srv.add_argument("--port", type=int, default=int(os.environ.get("AGENT_DESK_PORT") or DEFAULT_BASE_PORT))
 
     p_ui = sub.add_parser("ui", help="Print Monitor Dashboard URL (and optionally open in browser)")
     p_ui.add_argument("--open", action="store_true", help="Open URL in default browser")
@@ -510,6 +512,10 @@ def main() -> int:
         return 0
 
     hdir = get_home_dir()
+    if args.cmd == "serve":
+        run_daemon(home_dir=hdir, preferred_port=args.port)
+        return 0
+
     if args.cmd == "restart":
         old = read_service_info(hdir)
         if old and old.get("pid"):

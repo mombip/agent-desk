@@ -199,16 +199,29 @@ def ensure_service(home_dir: Optional[Path] = None, preferred_port: Optional[int
                             "env": env,
                         }
                         if os.name == "nt":
-                            popen_kw["creationflags"] = (
+                            base_flags = (
                                 getattr(subprocess, "CREATE_NO_WINDOW", 0)
                                 | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
                             )
+                            breakaway_flag = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+                            try:
+                                popen_kw["creationflags"] = base_flags | breakaway_flag
+                                proc = subprocess.Popen(
+                                    [sys.executable, "-m", "agent_desk.server", "--port", port_arg],
+                                    **popen_kw,
+                                )
+                            except OSError:
+                                popen_kw["creationflags"] = base_flags
+                                proc = subprocess.Popen(
+                                    [sys.executable, "-m", "agent_desk.server", "--port", port_arg],
+                                    **popen_kw,
+                                )
                         else:
                             popen_kw["start_new_session"] = True
-                        proc = subprocess.Popen(
-                            [sys.executable, "-m", "agent_desk.server", "--port", port_arg],
-                            **popen_kw,
-                        )
+                            proc = subprocess.Popen(
+                                [sys.executable, "-m", "agent_desk.server", "--port", port_arg],
+                                **popen_kw,
+                            )
                         proc.returncode = 0  # Intentionally detached daemon; suppress Popen.__del__ warning
 
                     boot_deadline = time.time() + 4.5
