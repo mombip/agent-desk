@@ -1,6 +1,6 @@
 # Agent Desk (`agent-desk`)
 
-Lightweight, zero-dependency multi-agent session coordinator, cross-model review dispatcher, write-fenced file lease board, and **JetBrains Darcula-Darker** monitor UI for **Claude Code**, **Antigravity**, and other coding CLIs.
+Lightweight, zero-dependency multi-agent session coordinator, cross-model review dispatcher, write-fenced file lease board, and dark monitor UI for **Claude Code**, **Antigravity**, and other coding CLIs.
 
 ## Key Capabilities
 
@@ -19,9 +19,10 @@ Lightweight, zero-dependency multi-agent session coordinator, cross-model review
   - **Keep-Going on Error Protocol**: Workers continue after non-fatal errors and emit structured `KIND:ERROR` / `KIND:NEED_DATA` alerts (`desk report-error`) so the initiating session can supply missing files/diffs and re-delegate.
 - **Write-Time Epoch Fencing & Git Conflict Radar**:
   - Monotonic `fence` numbers on file/glob leases, `PreToolUse` write-conflict blocking, and live `git status` overlap detection.
-- **Human-Only Decision Gate (`needs_user`)**:
+- **Human-Only Decision Gate (`needs_user`) & Agent Notifications (`desk notify`)**:
+  - Any agent can report work completion (`desk notify --done`) or required user input (`desk notify --input [--options ...]`) via CLI or MCP (`notify_done` / `notify_input`), logging to the board and firing desktop (`notify-send` / `osascript`) and optional webhook (`AGENT_DESK_WEBHOOK_URL`) alerts.
   - Fail-closed timeout + `0600 ~/.agent-desk/ui.secret` verification so agents cannot self-approve human gates.
-- **Obsidian / JetBrains Darcula-Darker style inspired Monitor UI (`Workbench`, `Flowchart`, `Sequence`, `Split`)**:
+- **Dark Monitor UI (`Workbench`, `Flowchart`, `Sequence`, `Split`)**:
   - Persistent multi-level `Agent Relations` initiator tree with folding, resizable panes, and docked bottom inspector (`Final Response & Transcript`, `Commands & Tools`, `Background & Stream Log`, `Resources & Files`, `Communications`, `Pointer / Artifact`).
   - **Direct User Prompt, + Context, Live Status & Mid-Turn Interrupt Controls in Transcript Window**: Send prompts (`Send ⏎`), append additional context to a previous message/task (`+ Context`), request non-disruptive live progress (`? Status`), pivot an active turn (`⚡ Steer`), or stop execution (`■ Stop`) directly from the Transcript Window (human-verified via `ui.secret`), with `CONTEXT`, `STATUS_REQ`, `STATUS_REPLY`, and `INTERRUPT` edges rendered across Flowchart and Sequence views.
   - **Interactive Flowchart**: Unlimited 2D canvas panning & cursor-centered `Ctrl+Scroll` zoom, free node/group dragging & corner resizing, detachable initiator lanes, dedicated **`⌨ USER INPUT`** node with separate directed **`PROMPT`** (message) & **`RESPONSE`** edges, `Aggregate lines` bundling with full communication drill-down, and top **Timeline** axis with event marks and live-following `From` / `To` sliders.

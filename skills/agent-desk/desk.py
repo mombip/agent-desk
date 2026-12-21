@@ -27,7 +27,7 @@ if hasattr(sys.stderr, "reconfigure"):
 
 from agent_desk.inspector import detect_connecting_session, extract_artifact_section  # noqa: E402
 from agent_desk.mcp_stdio import run_mcp_stdio  # noqa: E402
-from agent_desk.notifier import notify_action_needed  # noqa: E402
+from agent_desk.notifier import notify_action_needed, notify_agent_event  # noqa: E402
 from agent_desk.runner import launch_detached_supervisor  # noqa: E402
 from agent_desk.server import DEFAULT_BASE_PORT, ensure_service, local_http_json, read_service_info, run_daemon  # noqa: E402
 from agent_desk.store import DeskStore, get_home_dir  # noqa: E402
@@ -800,6 +800,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_ptr = sub.add_parser("pointer", help="Read exact lines from a file#L10-40 pointer")
     p_ptr.add_argument("ptr", help="Pointer string e.g. src/main.py#L10-35")
+
+    p_ntf = sub.add_parser("notify", help="Inform user that work is done or input is required and send a desktop/webhook notification")
+    ev_grp = p_ntf.add_mutually_exclusive_group()
+    ev_grp.add_argument("--done", action="store_true", help="Report that work is completed (normal urgency)")
+    ev_grp.add_argument("--input", dest="need_input", action="store_true", help="Report that user input is required (critical urgency)")
+    p_ntf.add_argument("--event", default="", choices=["", "done", "input"], help="Event type: done or input (alternative to --done/--input)")
+    p_ntf.add_argument("--msg", required=True, help="Concise 1-line summary of completed work or required input")
+    p_ntf.add_argument("--task", default="-", help="Optional task ID (e.g. T-001)")
+    p_ntf.add_argument("--ptr", default="-", help="Optional file#Lstart-end or artifact pointer")
+    p_ntf.add_argument("--options", default="", help="Optional comma-separated choices (for --input; opens a clickable UI gate)")
+    p_ntf.add_argument("--gate", action="store_true", help="When used with --input, also open a needs_user gate in the UI")
+    p_ntf.add_argument("--as", dest="peer_id", default="", help="Reporting agent peer ID (auto-inferred if omitted)")
 
     sub.add_parser("notify-test", help="Send a test desktop notification to verify alerts work")
     sub.add_parser("mcp", help="Run 3-tool stdio MCP server")
@@ -1663,6 +1675,59 @@ def main() -> int:
         else:
             sys.stderr.write(f"ERR: {res.get('error')}\n")
             return 1
+        return 0
+
+    if args.cmd == "notify":
+        peer, vendor, _ = _infer_peer_and_vendor(args.peer_id, "")
+        if args.need_input:
+            ev = "input"
+        elif args.done:
+            ev = "done"
+        elif args.event:
+            ev = args.event
+        else:
+            ev = "done"
+        opts = [x.strip() for x in args.options.split(",") if x.strip()] if args.options else []
+        res = _api(
+            url,
+            "POST",
+            "/api/notify",
+            {
+                "peer_id": peer,
+                "vendor": vendor,
+                "event": ev,
+                "summary": args.msg,
+                "task_id": args.task,
+                "ptr": args.ptr,
+                "options": opts,
+                "open_gate": bool(args.gate or opts),
+                "workspace": os.getcwd(),
+            },
+        )
+        if not res.get("ok"):
+            sys.stderr.write(f"ERR: {res.get('error')}\n")
+            return 1
+        # Fallback to caller env if daemon lacked DISPLAY / AGENT_DESK_WEBHOOK_URL
+        if not res.get("notified") and res.get("via") in ("no-display", "disabled"):
+            ok_loc, via_loc = notify_agent_event(
+                event=ev,
+                peer_id=peer,
+                summary=args.msg,
+                task_id=args.task,
+                ptr=args.ptr,
+                dashboard_url=url,
+            )
+            if ok_loc:
+                res["notified"] = True
+                res["via"] = via_loc
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            gate = res.get("gate") or {}
+            gate_tag = f" | gate=G-{gate['gate_id']}" if gate.get("gate_id") else ""
+            print(
+                f"NOTIFIED [{ev.upper()}] @{peer} (sent={res.get('notified')}, via={res.get('via')}{gate_tag}) | UI: {url}"
+            )
         return 0
 
     if args.cmd == "notify-test":

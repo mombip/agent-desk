@@ -3,13 +3,14 @@ name: agent-desk
 description: >-
   Lightweight multi-agent session coordinator, cross-model delegation runner,
   mid-turn context/status & interrupt controller, live open-window bridge,
-  write-fenced file lease board, and JetBrains Darcula-Darker monitor dashboard
+  write-fenced file lease board, and dark-theme monitor dashboard
   for Claude Code, Antigravity, and other coding CLIs. Use whenever asked to
   delegate research, critique an algorithm/solution, hunt holes across models,
   run a cross-vendor code review, add supplementary context to a previous
   message or running task, ask a working agent for live status, interrupt/steer
   an active agent mid-turn, coordinate live Antigravity/Claude windows without
-  token waste, lock/lease files, or open the Agent Desk monitor UI.
+  token waste, notify the user when work is done or input is required,
+  lock/lease files, or open the Agent Desk monitor UI.
 ---
 
 # Agent Desk (`agent-desk`)
@@ -202,8 +203,22 @@ $DESK handoff --task T-002 --as ag-lead --to @cl-test \
   --msg "Auth logic complete; lease transferred for edge-case tests"
 ```
 
-### 4. Human Decision Gate (`needs_user`)
-When facing an irreversible action or architectural fork requiring human judgment:
+### 4. Notify User (Work Done / Input Required) & Human Decision Gate (`needs_user`)
+Any agent (Claude, Antigravity, Codex, or headless worker) can alert the user directly with an OS desktop notification (`notify-send` / `osascript`) and optional webhook (`AGENT_DESK_WEBHOOK_URL`) — even without an open task ID:
+```bash
+# Inform user that work is finished (normal urgency + records KIND:DONE on the board):
+$DESK notify --done --msg "Auth refactor complete; 14/14 tests pass" --ptr src/auth/token.py#L15-88
+
+# Inform user that input is required (critical urgency + records KIND:NEEDS_USER):
+$DESK notify --input --msg "Need API key or staging URL before running integration tests"
+
+# Ask for input with clickable UI choices (also opens a needs_user gate):
+$DESK notify --input --ptr docs/migration.md#L1-40 \
+  --options "Approve migration,Keep v1 schema" \
+  --msg "Drop legacy v1 columns now or keep dual-write?"
+```
+
+Or open a formal `needs_user` Human Decision Gate tied to a task:
 ```bash
 $DESK gate --as ag-lead --task T-002 \
   --ptr docs/migration.md#L1-40 \
@@ -213,7 +228,7 @@ $DESK gate --as ag-lead --task T-002 \
 *(Unanswered gates fail closed after timeout; only the human UI or `desk gate-resolve --human` can resolve them.)*
 
 ### 5. Monitor Dashboard, Transcript User Prompt, + Context, Live Status & Interrupt Controls
-Print or open the JetBrains Darcula-Darker live monitor (`LIVE` window badges, `+ Context` / `? Status` / `⚡ Steer` / `■ Stop` controls in the docked Transcript Window, `Comm Overhead %`, `Signal Ratio`, `Needs-User` gate bar, conflict radar, and `USER INPUT` / `CONTEXT` / `STATUS_REQ` / `STATUS_REPLY` / `INTERRUPT` graph edges):
+Print or open the live monitor dashboard (`LIVE` window badges, `+ Context` / `? Status` / `⚡ Steer` / `■ Stop` controls in the docked Transcript Window, `Comm Overhead %`, `Signal Ratio`, `Needs-User` gate bar, conflict radar, and `USER INPUT` / `CONTEXT` / `STATUS_REQ` / `STATUS_REPLY` / `INTERRUPT` / `CLAUDE_IPC` graph edges):
 ```bash
 $DESK status
 $DESK windows

@@ -30,11 +30,11 @@ TOOLS_SCHEMA = [
     },
     {
         "name": "desk_task",
-        "description": "Manage tasks/leases/control: op=delegate|done|handoff|claim|release|gate|add_context|ask_status|interrupt.",
+        "description": "Manage tasks/leases/control/alerts: op=delegate|done|handoff|claim|release|gate|add_context|ask_status|interrupt|notify_done|notify_input.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "op": {"type": "string", "enum": ["delegate", "done", "handoff", "claim", "release", "gate", "add_context", "ask_status", "interrupt"]},
+                "op": {"type": "string", "enum": ["delegate", "done", "handoff", "claim", "release", "gate", "add_context", "ask_status", "interrupt", "notify_done", "notify_input"]},
                 "peer": {"type": "string"},
                 "task_id": {"type": "string"},
                 "kind": {"type": "string", "description": "research|critique|hole_hunt|ideate|code_review|implement (or steer|abort for interrupt)"},
@@ -349,6 +349,26 @@ def _handle_tool_call(name: str, args: Dict[str, Any]) -> str:
                 },
             )
             return f"GATE_OPEN G-{r.get('gate', {}).get('gate_id')} (waiting_on_user)"
+
+        if op in ("notify_done", "notify_input"):
+            ev = "input" if op == "notify_input" else "done"
+            r = _api_call(
+                url,
+                "POST",
+                "/api/notify",
+                {
+                    "peer_id": peer,
+                    "vendor": info["vendor"],
+                    "event": ev,
+                    "summary": str(args.get("title") or ("Input required" if ev == "input" else "Work completed")),
+                    "task_id": str(args.get("task_id") or "-"),
+                    "ptr": ptrs[0] if ptrs else "-",
+                    "workspace": cwd,
+                },
+            )
+            if not r.get("ok"):
+                return f"ERR: {r.get('error')}"
+            return f"NOTIFIED_{ev.upper()} @{peer} (sent={r.get('notified')}, via={r.get('via')})"
 
     return f"ERR: Unknown tool '{name}'"
 

@@ -89,7 +89,7 @@ def _install_antigravity_hooks_plugin(home: Path) -> str:
         "displayName": "Agent Desk — Live Coordination & Lease Board",
         "version": "1.0.0",
         "description": (
-            "CLI-first cross-model delegation, file write-lease fencing, and Darcula-Darker "
+            "CLI-first cross-model delegation, file write-lease fencing, and dark-theme "
             "monitor UI with zero-token idle lifecycle hooks."
         ),
     }
