@@ -24,6 +24,7 @@ if str(SKILL_DIR) not in sys.path:
 from agent_desk.inspector import (
     auto_adopt_connected_peers,
     build_initiator_groups,
+    discover_claude_ipc_messages,
     parse_antigravity_transcript,
     read_pointer_preview,
 )  # noqa: E402
@@ -1273,6 +1274,527 @@ console.log(JSON.stringify({
             self.assertTrue(out["inputCleared"])
             self.assertTrue(out["barHiddenOnUserInspector"])
             self.assertTrue(out["userInspectorHasPromptBtn"])
+
+    def test_17_agent_notify_done_and_input_required(self) -> None:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+
+        received: list[dict] = []
+
+        class _HookHandler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length).decode("utf-8", errors="replace") if length else "{}"
+                received.append(json.loads(raw))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        srv = HTTPServer(("127.0.0.1", 0), _HookHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            env_n = dict(self.env)
+            env_n["AGENT_DESK_NOTIFY"] = "force"
+            env_n["AGENT_DESK_WEBHOOK_URL"] = f"http://127.0.0.1:{port}/hook"
+            env_n["DISPLAY"] = ""
+            env_n["WAYLAND_DISPLAY"] = ""
+            env_n["DBUS_SESSION_BUS_ADDRESS"] = ""
+
+            # 1. Any agent reports work done -> records KIND:DONE + sets peer idle + sends normal notification
+            r_done = subprocess.run(
+                [
+                    sys.executable,
+                    str(DESK_PY),
+                    "--home",
+                    str(self.home),
+                    "--json",
+                    "notify",
+                    "--done",
+                    "--as",
+                    "cl-worker",
+                    "--msg",
+                    "Auth refactor complete; all tests pass",
+                    "--ptr",
+                    "src/auth.py#L1-50",
+                ],
+                capture_output=True,
+                text=True,
+                env=env_n,
+                check=True,
+            )
+            d_done = json.loads(r_done.stdout)
+            self.assertTrue(d_done["ok"])
+            self.assertEqual(d_done["event"], "done")
+            self.assertTrue(d_done["notified"])
+            self.assertIn("webhook", d_done["via"])
+            self.assertEqual(d_done["message"]["kind"], "DONE")
+            self.assertEqual(d_done["message"]["to_peer"], "user")
+
+            # 2. Any agent reports input required -> records KIND:NEEDS_USER + sets peer waiting + sends critical alert
+            r_in = subprocess.run(
+                [
+                    sys.executable,
+                    str(DESK_PY),
+                    "--home",
+                    str(self.home),
+                    "--json",
+                    "notify",
+                    "--input",
+                    "--as",
+                    "agy-worker",
+                    "--msg",
+                    "Need staging URL before running integration suite",
+                ],
+                capture_output=True,
+                text=True,
+                env=env_n,
+                check=True,
+            )
+            d_in = json.loads(r_in.stdout)
+            self.assertTrue(d_in["ok"])
+            self.assertEqual(d_in["event"], "input")
+            self.assertTrue(d_in["notified"])
+            self.assertEqual(d_in["message"]["kind"], "NEEDS_USER")
+
+            # 3. Input required with --options also opens a clickable needs_user gate
+            r_gate = subprocess.run(
+                [
+                    sys.executable,
+                    str(DESK_PY),
+                    "--home",
+                    str(self.home),
+                    "--json",
+                    "notify",
+                    "--input",
+                    "--as",
+                    "agy-worker",
+                    "--msg",
+                    "Choose storage engine",
+                    "--options",
+                    "SQLite,Postgres",
+                ],
+                capture_output=True,
+                text=True,
+                env=env_n,
+                check=True,
+            )
+            d_gate = json.loads(r_gate.stdout)
+            self.assertTrue(d_gate["ok"])
+            self.assertIsNotNone(d_gate["gate"])
+            self.assertEqual(d_gate["gate"]["status"], "open")
+
+            # Verify webhook payloads received
+            self.assertGreaterEqual(len(received), 3)
+            self.assertEqual(received[0]["event"], "done")
+            self.assertEqual(received[0]["urgency"], "normal")
+            self.assertIn("Work Done", received[0]["title"])
+            self.assertIn("@cl-worker", received[0]["title"])
+            self.assertEqual(received[1]["event"], "input")
+            self.assertEqual(received[1]["urgency"], "critical")
+            self.assertIn("Input Required", received[1]["title"])
+            self.assertEqual(received[2]["urgency"], "critical")
+            self.assertIn("Decision Needed", received[2]["title"])
+
+            # Verify peer statuses updated on the board
+            store = DeskStore(self.home)
+            peers_by_id = {p["peer_id"]: p for p in store.list_peers()}
+            self.assertEqual(peers_by_id["cl-worker"]["status"], "idle")
+            self.assertEqual(peers_by_id["agy-worker"]["status"], "waiting")
+
+            # 4. MCP desk_task supports op=notify_done and op=notify_input
+            mcp_reqs = (
+                json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+                + "\n"
+                + json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "desk_task",
+                            "arguments": {"op": "notify_done", "peer": "mcp-bot", "title": "Indexing finished"},
+                        },
+                    }
+                )
+                + "\n"
+                + json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "desk_task",
+                            "arguments": {"op": "notify_input", "peer": "mcp-bot", "title": "Confirm deploy target"},
+                        },
+                    }
+                )
+                + "\n"
+            )
+            mcp_proc = subprocess.run(
+                [sys.executable, str(DESK_PY), "--home", str(self.home), "mcp"],
+                input=mcp_reqs,
+                capture_output=True,
+                text=True,
+                env=env_n,
+                check=True,
+            )
+            mcp_lines = [json.loads(ln) for ln in mcp_proc.stdout.strip().splitlines() if ln.strip()]
+            self.assertIn("NOTIFIED_DONE", mcp_lines[1]["result"]["content"][0]["text"])
+            self.assertIn("NOTIFIED_INPUT", mcp_lines[2]["result"]["content"][0]["text"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_18_claude_internal_ipc_monitoring_and_visualization(self) -> None:
+        # Build synthetic ~/.claude/sessions and ~/.claude/projects layout
+        sess_dir = self.home / "fake_claude_sessions"
+        proj_dir = self.home / "fake_claude_projects" / "demo-project"
+        sess_dir.mkdir(parents=True)
+        proj_dir.mkdir(parents=True)
+
+        (sess_dir / "9001.json").write_text(
+            json.dumps(
+                {
+                    "pid": 9001,
+                    "sessionId": "11111111-aaaa-bbbb-cccc-000000000001",
+                    "name": "cl-frontend",
+                    "cwd": "/workspace/app",
+                    "messagingSocketPath": "/run/user/1000/cc-socks/9001",
+                    "status": "active",
+                }
+            ),
+            encoding="utf-8",
+        )
+        (sess_dir / "9002.json").write_text(
+            json.dumps(
+                {
+                    "pid": 9002,
+                    "sessionId": "22222222-aaaa-bbbb-cccc-000000000002",
+                    "name": "cl-backend",
+                    "cwd": "/workspace/app",
+                    "messagingSocketPath": "/run/user/1000/cc-socks/9002",
+                    "status": "active",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # Sender transcript: 1 cross-session SendMessage by UDS socket + 1 internal subagent SendMessage (must be skipped)
+        (proj_dir / "11111111-aaaa-bbbb-cccc-000000000001.jsonl").write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "type": "assistant",
+                            "sessionId": "11111111-aaaa-bbbb-cccc-000000000001",
+                            "cwd": "/workspace/app",
+                            "timestamp": "2026-12-21T15:00:00.000Z",
+                            "message": {
+                                "content": [
+                                    {
+                                        "type": "tool_use",
+                                        "name": "SendMessage",
+                                        "input": {
+                                            "to": "uds:/run/user/1000/cc-socks/9002",
+                                            "recipient_kind": "session",
+                                            "summary": "Verify v2 auth endpoint schema",
+                                            "message": "Please confirm /api/v2/auth returns token_ttl_s.",
+                                        },
+                                    },
+                                    {
+                                        "type": "tool_use",
+                                        "name": "SendMessage",
+                                        "input": {
+                                            "to": "a1d4069c7b860527c",
+                                            "recipient_kind": "agent",
+                                            "summary": "Internal subagent note",
+                                            "message": "Should be ignored as subagent traffic.",
+                                        },
+                                    },
+                                ]
+                            },
+                        }
+                    )
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        # Receiver transcript: matching inbound peer queued_command (deduplicated) + reply back to cl-frontend
+        (proj_dir / "22222222-aaaa-bbbb-cccc-000000000002.jsonl").write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "type": "attachment",
+                            "sessionId": "22222222-aaaa-bbbb-cccc-000000000002",
+                            "cwd": "/workspace/app",
+                            "timestamp": "2026-12-21T15:00:01.000Z",
+                            "attachment": {
+                                "type": "queued_command",
+                                "timestamp": "2026-12-21T15:00:01.000Z",
+                                "origin": {
+                                    "kind": "peer",
+                                    "from": "uds:/run/user/1000/cc-socks/9001",
+                                    "verifiedPeerPid": 9001,
+                                    "name": "cl-frontend",
+                                    "msg_id": "ipc-msg-001",
+                                    "body": "Please confirm /api/v2/auth returns token_ttl_s.",
+                                },
+                            },
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "type": "assistant",
+                            "sessionId": "22222222-aaaa-bbbb-cccc-000000000002",
+                            "cwd": "/workspace/app",
+                            "timestamp": "2026-12-21T15:00:25.000Z",
+                            "message": {
+                                "content": [
+                                    {
+                                        "type": "tool_use",
+                                        "name": "SendMessage",
+                                        "input": {
+                                            "to": "cl-frontend",
+                                            "recipient_kind": "name",
+                                            "summary": "Confirmed token_ttl_s is int seconds",
+                                            "message": "Confirmed: /api/v2/auth returns token_ttl_s as integer seconds.",
+                                        },
+                                    }
+                                ]
+                            },
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        ipc_msgs, ipc_peers = discover_claude_ipc_messages(
+            peers=[],
+            discovered=[],
+            sessions_dir=sess_dir,
+            projects_dir=proj_dir.parent,
+        )
+        # Exactly 2 session-to-session messages (outbound+inbound deduplicated; internal subagent skipped)
+        self.assertEqual(len(ipc_msgs), 2)
+        self.assertEqual({p["peer_id"] for p in ipc_peers}, {"cl-frontend", "cl-backend"})
+        self.assertTrue(all(m["kind"] == "CLAUDE_IPC" for m in ipc_msgs))
+        self.assertTrue(all(m["source"] == "claude_ipc" for m in ipc_msgs))
+
+        # Ordered newest first: reply (cl-backend -> cl-frontend), then request (cl-frontend -> cl-backend)
+        self.assertEqual((ipc_msgs[0]["from_peer"], ipc_msgs[0]["to_peer"]), ("cl-backend", "cl-frontend"))
+        self.assertIn("token_ttl_s", ipc_msgs[0]["summary"])
+        self.assertEqual((ipc_msgs[1]["from_peer"], ipc_msgs[1]["to_peer"]), ("cl-frontend", "cl-backend"))
+        self.assertEqual(ipc_msgs[1]["summary"], "Verify v2 auth endpoint schema")
+
+        # Feeds cleanly into build_initiator_groups -> 2 separate Claude initiator groups with bidirectional crossRefs!
+        groups = build_initiator_groups(ipc_peers, [], ipc_msgs, {}, {})
+        by_init = {g["initiator"]: g for g in groups}
+        self.assertEqual(set(by_init.keys()), {"cl-frontend", "cl-backend"})
+        self.assertEqual(by_init["cl-frontend"]["crossRefs"][0]["peer_id"], "cl-backend")
+        self.assertEqual(by_init["cl-frontend"]["crossRefs"][0]["dir"], "both")
+
+        # UI contains CLAUDE_IPC styling and valid JS syntax
+        html = render_dashboard_html({"port": 8795, "pid": 1234}, "sec")
+        self.assertIn("CLAUDE_IPC: '#b98462'", html)
+        self.assertIn("badge-claude-ipc", html)
+
+    def test_19_flow_pair_req_resp_and_single_caller_arrow(self) -> None:
+        html = render_dashboard_html({"port": 8795, "pid": 1234}, "sec")
+        self.assertIn('id="pairReqRespChk"', html)
+        self.assertIn("function setFlowPairReqResp(", html)
+        self.assertNotIn("marker-start=", html)
+
+        import shutil
+        node_bin = shutil.which("node")
+        if node_bin:
+            script_body = html.split("<script>", 1)[1].rsplit("</script>", 1)[0]
+            harness = (
+                "const els = {};\n"
+                "function mkEl() { return {addEventListener:()=>{}, style:{}, classList:{add:()=>{},remove:()=>{},toggle:()=>{},contains:()=>false}, setAttribute:()=>{}, getAttribute:()=>'', querySelectorAll:()=>[], innerHTML:'', textContent:'', value:'', clientWidth:900, checked:false}; }\n"
+                "global.window = {addEventListener:()=>{}, innerHeight:900};\n"
+                "global.document = {addEventListener:()=>{}, querySelectorAll:()=>[], getElementById:(id)=>(els[id]||(els[id]=mkEl())), documentElement:{style:{setProperty:()=>{},getPropertyValue:()=>''}}, body:{style:{}}};\n"
+                "global.fetch = () => Promise.resolve({json:()=>Promise.resolve({ok:false})});\n"
+                "global.setInterval = () => 0;\n"
+                + script_body
+                + """
+const now = Date.now() / 1000;
+STATE = {
+  initiator_aliases: {},
+  initiator_groups: [
+    {
+      id: 'tree-0', initiator: 'cl-a', isInitiatorTree: true, workspace: '/ws', wsShort: 'ws',
+      members: [{peer_id:'cl-a', vendor:'claude', is_initiator:true, children:[], subagents:[]}],
+      roots: [{peer_id:'cl-a', vendor:'claude', is_initiator:true, children:[], subagents:[]}],
+      tasks: [], totalSubagents: 0, crossRefs: []
+    },
+    {
+      id: 'tree-1', initiator: 'cl-b', isInitiatorTree: true, workspace: '/ws', wsShort: 'ws',
+      members: [{peer_id:'cl-b', vendor:'claude', is_initiator:true, children:[], subagents:[]}],
+      roots: [{peer_id:'cl-b', vendor:'claude', is_initiator:true, children:[], subagents:[]}],
+      tasks: [], totalSubagents: 0, crossRefs: []
+    }
+  ],
+  peers: [
+    {peer_id:'cl-a', vendor:'claude', status:'active', last_seen_at: now},
+    {peer_id:'cl-b', vendor:'claude', status:'active', last_seen_at: now}
+  ],
+  tasks: [],
+  workers: [],
+  messages: [
+    {msg_id:1, task_id:'-', from_peer:'cl-a', to_peer:'cl-b', kind:'CLAUDE_IPC', summary:'Req 1', wire_text:'KIND:CLAUDE_IPC', created_at: now - 40},
+    {msg_id:2, task_id:'-', from_peer:'cl-b', to_peer:'cl-a', kind:'CLAUDE_IPC', summary:'Resp 1', wire_text:'KIND:CLAUDE_IPC', created_at: now - 35},
+    {msg_id:3, task_id:'-', from_peer:'cl-a', to_peer:'cl-b', kind:'CLAUDE_IPC', summary:'Req 2', wire_text:'KIND:CLAUDE_IPC', created_at: now - 20},
+    {msg_id:4, task_id:'-', from_peer:'cl-b', to_peer:'cl-a', kind:'CLAUDE_IPC', summary:'Resp 2', wire_text:'KIND:CLAUDE_IPC', created_at: now - 15}
+  ],
+  agent_activities: {}
+};
+
+VIEW_MODE = 'flowchart';
+// 1. Aggregate ALL -> 1 edge from caller (cl-a) to callee (cl-b), 0 marker-start arrowheads
+setFlowAggregateEdges(true);
+const aggEdges = Array.from(LAST_FLOW_EDGE_MAP.values());
+const aggSvg = document.getElementById('flowSvgContainer').innerHTML;
+
+// 2. Pair req+resp -> 2 separate paths (Req1+Resp1 and Req2+Resp2), each from caller cl-a -> cl-b with 1 arrowhead
+setFlowPairReqResp(true);
+const pairEdges = Array.from(LAST_FLOW_EDGE_MAP.values());
+const pairSvg = document.getElementById('flowSvgContainer').innerHTML;
+
+// 3. Unaggregated -> 4 separate paths
+setFlowPairReqResp(false);
+const rawEdges = Array.from(LAST_FLOW_EDGE_MAP.values());
+
+// 4. Full Aggregate with BOTH outgoing (cl-a->cl-b) AND incoming non-response (cl-b->cl-a) initiations -> 2 separate directed aggregates!
+STATE.messages.push(
+  {msg_id:5, task_id:'T-900', from_peer:'cl-b', to_peer:'cl-a', kind:'DISPATCH', summary:'B calls A', wire_text:'KIND:DISPATCH', created_at: now - 10},
+  {msg_id:6, task_id:'T-900', from_peer:'cl-a', to_peer:'cl-b', kind:'VERDICT', summary:'A replies to B', wire_text:'KIND:VERDICT', created_at: now - 5}
+);
+setFlowAggregateEdges(true);
+const biAggEdges = Array.from(LAST_FLOW_EDGE_MAP.values());
+
+console.log(JSON.stringify({
+  aggCount: aggEdges.length,
+  aggFromTo: aggEdges.map(e => `${e.from}->${e.to}(${e.count})`),
+  aggHasMarkerStart: aggSvg.includes('marker-start='),
+  aggHasMarkerEnd: aggSvg.includes('marker-end='),
+  pairCount: pairEdges.length,
+  pairFromTo: pairEdges.map(e => `${e.from}->${e.to}(${e.count})`),
+  pairHasMarkerStart: pairSvg.includes('marker-start='),
+  pairHasMarkerEnd: pairSvg.includes('marker-end='),
+  rawCount: rawEdges.length,
+  biAggCount: biAggEdges.length,
+  biAggFromTo: biAggEdges.map(e => `${e.from}->${e.to}(${e.count})`).sort()
+}));
+"""
+            )
+            js_file = self.home / "flow_pair_harness.js"
+            js_file.write_text(harness, encoding="utf-8")
+            run = subprocess.run([node_bin, str(js_file)], capture_output=True, text=True, check=True)
+            out = json.loads(run.stdout.strip().splitlines()[-1])
+
+            self.assertEqual(out["aggCount"], 1)
+            self.assertEqual(out["aggFromTo"], ["cl-a->cl-b(4)"])
+            self.assertFalse(out["aggHasMarkerStart"])
+            self.assertTrue(out["aggHasMarkerEnd"])
+
+            self.assertEqual(out["pairCount"], 2)
+            self.assertEqual(out["pairFromTo"], ["cl-a->cl-b(2)", "cl-a->cl-b(2)"])
+            self.assertFalse(out["pairHasMarkerStart"])
+            self.assertTrue(out["pairHasMarkerEnd"])
+
+            self.assertEqual(out["rawCount"], 4)
+            self.assertEqual(out["biAggCount"], 2)
+            self.assertEqual(out["biAggFromTo"], ["cl-a->cl-b(4)", "cl-b->cl-a(2)"])
+
+    def test_20_timeline_axis_span_buttons_and_calendar_start(self) -> None:
+        html = render_dashboard_html({"port": 8795, "pid": 1234}, "sec")
+        self.assertIn('id="axisSpanBtnFull"', html)
+        self.assertIn('id="axisSpanBtn7d"', html)
+        self.assertIn('id="axisSpanBtn3d"', html)
+        self.assertIn('id="axisSpanBtn1d"', html)
+        self.assertIn('id="flowStartDateInput"', html)
+        self.assertIn("DEFAULT_AXIS_SPAN_MODE = '3d'", html)
+
+        import shutil
+        node_bin = shutil.which("node")
+        if node_bin:
+            script_body = html.split("<script>", 1)[1].rsplit("</script>", 1)[0]
+            harness = (
+                "const els = {};\n"
+                "function mkEl() { return {addEventListener:()=>{}, style:{}, classList:{add:()=>{},remove:()=>{},toggle:()=>{},contains:()=>false}, setAttribute:()=>{}, getAttribute:()=>'', querySelectorAll:()=>[], innerHTML:'', textContent:'', value:'', clientWidth:640}; }\n"
+                "global.window = {addEventListener:()=>{}, innerHeight:900};\n"
+                "global.document = {addEventListener:()=>{}, activeElement:null, querySelectorAll:()=>[], getElementById:(id)=>(els[id]||(els[id]=mkEl())), documentElement:{style:{setProperty:()=>{},getPropertyValue:()=>''}}, body:{style:{}}};\n"
+                "global.fetch = () => Promise.resolve({json:()=>Promise.resolve({ok:false})});\n"
+                "global.setInterval = () => 0;\n"
+                + script_body
+                + """
+const now = Date.now() / 1000;
+const data = {
+  initiator_aliases: {},
+  peers: [],
+  tasks: [],
+  messages: [
+    {msg_id:1, from_peer:'cl-a', to_peer:'cl-b', kind:'HANDOFF', created_at: now - 10 * 86400},
+    {msg_id:2, from_peer:'cl-a', to_peer:'cl-b', kind:'HANDOFF', created_at: now - 2 * 3600}
+  ],
+  agent_activities: {}
+};
+
+const defMode = FLOW_TIME_FILTER.axisSpanMode;
+const win3d = computeTimeBoundsAndWindow(data);
+const span3dDays = Math.round((win3d.axisMaxTs - win3d.axisMinTs) / 86400);
+
+setFlowAxisSpan('7d');
+const win7d = computeTimeBoundsAndWindow(data);
+const span7dDays = Math.round((win7d.axisMaxTs - win7d.axisMinTs) / 86400);
+
+setFlowAxisSpan('1d');
+const win1d = computeTimeBoundsAndWindow(data);
+const span1dDays = Math.round((win1d.axisMaxTs - win1d.axisMinTs) / 86400);
+
+setFlowAxisSpan('full');
+const winFull = computeTimeBoundsAndWindow(data);
+const spanFullDays = Math.round((winFull.axisMaxTs - winFull.axisMinTs) / 86400);
+
+// Calendar start date picker sets custom start timestamp & expands axisMinTs if earlier than 1d stripe
+setFlowAxisSpan('1d');
+const fiveDaysAgo = new Date((now - 5 * 86400) * 1000);
+const pad2 = n => String(n).padStart(2, '0');
+const calStr = `${fiveDaysAgo.getFullYear()}-${pad2(fiveDaysAgo.getMonth()+1)}-${pad2(fiveDaysAgo.getDate())}T${pad2(fiveDaysAgo.getHours())}:${pad2(fiveDaysAgo.getMinutes())}`;
+onFlowStartDateChange(calStr);
+const winCal = computeTimeBoundsAndWindow(data);
+
+console.log(JSON.stringify({
+  defMode, span3dDays, span7dDays, span1dDays, spanFullDays,
+  calPreset: FLOW_TIME_FILTER.preset,
+  calExpandedAxis: (winCal.axisMaxTs - winCal.axisMinTs) >= 4.5 * 86400,
+  calEffFromMatches: Math.abs(winCal.effFrom - FLOW_TIME_FILTER.fromTs) < 2
+}));
+"""
+            )
+            js_file = self.home / "timeline_span_harness.js"
+            js_file.write_text(harness, encoding="utf-8")
+            run = subprocess.run([node_bin, str(js_file)], capture_output=True, text=True, check=True)
+            out = json.loads(run.stdout.strip().splitlines()[-1])
+
+            self.assertEqual(out["defMode"], "3d")
+            self.assertEqual(out["span3dDays"], 3)
+            self.assertEqual(out["span7dDays"], 7)
+            self.assertEqual(out["span1dDays"], 1)
+            self.assertEqual(out["spanFullDays"], 10)
+            self.assertEqual(out["calPreset"], "custom")
+            self.assertTrue(out["calExpandedAxis"])
+            self.assertTrue(out["calEffFromMatches"])
 
 
 if __name__ == "__main__":

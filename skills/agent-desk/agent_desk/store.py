@@ -464,12 +464,22 @@ class DeskStore:
                 check_badge=updated["check_status"] or "-",
                 summary=updated["verdict"] or updated["title"],
             )
-        if status in ("blocked", "failed"):
+        if status in ("done", "review", "blocked", "failed"):
+            if status in ("blocked", "failed"):
+                ntitle = f"Task {status.upper()} ({task_id})"
+                nevent = status
+            elif status == "review":
+                ntitle = f"Review Ready ({task_id})"
+                nevent = "done"
+            else:
+                ntitle = f"Work Done ({task_id})"
+                nevent = "done"
             notify_action_needed(
-                title=f"Task {status.upper()} ({task_id})",
+                title=ntitle,
                 body=f"@{actor_peer}: {updated['verdict'] or updated['title']}",
                 urgency="normal",
                 dedupe_key=f"task:{task_id}:{status}",
+                event=nevent,
             )
         return updated
 

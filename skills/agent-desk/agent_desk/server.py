@@ -30,6 +30,7 @@ from .inspector import (
     build_initiator_groups,
     collect_agent_activities,
     detect_git_dirty_and_conflicts,
+    discover_claude_ipc_messages,
     discover_local_sessions,
     extract_artifact_section,
     find_antigravity_transcript_with_surface,
@@ -42,6 +43,7 @@ from .inspector import (
     sanitize_peer_handle,
     save_spawn_defaults,
 )
+from .notifier import notify_agent_event
 from .protocol import ProtocolError
 from .runner import (
     collect_script_summary,
@@ -347,21 +349,30 @@ def build_handler(store: DeskStore, service_meta: Dict[str, Any], ui_secret: str
                 workers = store.list_workers(limit=25)
                 discovered = discover_local_sessions(max_recent=16)
                 peers = auto_adopt_connected_peers(store, peers, tasks, messages, discovered)
+                claude_ipc_msgs, claude_ipc_peers = discover_claude_ipc_messages(peers, discovered)
+                existing_pids = {p["peer_id"] for p in peers}
+                view_peers = list(peers) + [p for p in claude_ipc_peers if p["peer_id"] not in existing_pids]
+                msg_lim = int((qs.get("msg_limit") or ["80"])[0])
+                view_messages = sorted(
+                    list(messages) + list(claude_ipc_msgs),
+                    key=lambda m: float(m.get("created_at") or 0.0),
+                    reverse=True,
+                )[: max(msg_lim, len(messages))]
 
                 total_sess_tokens = sum(
                     int((s.get("tokens") or {}).get("total") or 0) for s in discovered
                 )
                 workspaces = (
-                    [p.get("cwd", "") for p in peers]
+                    [p.get("cwd", "") for p in view_peers]
                     + [t.get("workspace", "") for t in tasks]
                     + [s.get("cwd", "") for s in discovered]
                 )
                 git_radar = detect_git_dirty_and_conflicts(workspaces, leases)
                 telemetry = store.compute_telemetry(session_tokens_total=total_sess_tokens)
-                activities = collect_agent_activities(peers, workers, discovered)
-                initiator_aliases = resolve_initiator_aliases(peers, tasks, discovered)
+                activities = collect_agent_activities(view_peers, workers, discovered)
+                initiator_aliases = resolve_initiator_aliases(view_peers, tasks, discovered)
                 initiator_groups = build_initiator_groups(
-                    peers, tasks, messages, activities=activities, aliases=initiator_aliases
+                    view_peers, tasks, view_messages, activities=activities, aliases=initiator_aliases
                 )
                 model_catalog = get_model_catalog(store.home_dir)
                 reusable_workers = list_reusable_workers(store)
@@ -373,13 +384,14 @@ def build_handler(store: DeskStore, service_meta: Dict[str, Any], ui_secret: str
                         "telemetry": telemetry,
                         "model_catalog": model_catalog,
                         "reusable_workers": reusable_workers,
-                        "peers": peers,
+                        "peers": view_peers,
                         "discovered_sessions": discovered,
                         "agent_activities": activities,
                         "initiator_aliases": initiator_aliases,
                         "initiator_groups": initiator_groups,
                         "tasks": tasks,
-                        "messages": messages,
+                        "messages": view_messages,
+                        "claude_ipc_count": len(claude_ipc_msgs),
                         "leases": leases,
                         "gates": gates,
                         "workers": workers,
@@ -1111,6 +1123,84 @@ def build_handler(store: DeskStore, service_meta: Dict[str, Any], ui_secret: str
                         lease_id=int(body["lease_id"]) if body.get("lease_id") is not None else None,
                     )
                     return self._send_json({"ok": True, "released": n})
+
+                if path == "/api/notify":
+                    peer_id = str(body.get("peer_id") or "peer").lstrip("@") or "peer"
+                    raw_ev = str(body.get("event") or "done").strip().lower()
+                    if raw_ev in ("input", "needs_input", "needs_user", "question"):
+                        event = "input"
+                    elif raw_ev in ("done", "finished", "complete", "completed"):
+                        event = "done"
+                    else:
+                        return self._send_json(
+                            {"ok": False, "error": f"Invalid event '{raw_ev}'. Use 'done' or 'input'."},
+                            400,
+                        )
+                    summary = str(body.get("summary") or "").strip()
+                    if not summary:
+                        summary = "Input required from user" if event == "input" else "Work completed"
+                    task_id = str(body.get("task_id") or "-").strip() or "-"
+                    ptr = str(body.get("ptr") or "-").strip() or "-"
+                    options = body.get("options") if isinstance(body.get("options"), list) else []
+                    open_gate = bool(body.get("open_gate")) or (event == "input" and len(options) > 0)
+                    urgency = str(body.get("urgency") or "").strip().lower()
+
+                    existing_p = next((p for p in store.list_peers() if p["peer_id"] == peer_id), None)
+                    store.upsert_peer(
+                        peer_id=peer_id,
+                        vendor=str(body.get("vendor") or (existing_p or {}).get("vendor") or "cli"),
+                        role=str((existing_p or {}).get("role") or "lead"),
+                        transport=str((existing_p or {}).get("transport") or "cli"),
+                        session_id=str((existing_p or {}).get("session_id") or ""),
+                        pid=int((existing_p or {}).get("pid") or 0),
+                        cwd=str(body.get("workspace") or (existing_p or {}).get("cwd") or ""),
+                        git_branch=str((existing_p or {}).get("git_branch") or ""),
+                        model=str((existing_p or {}).get("model") or ""),
+                        status="waiting" if event == "input" else "idle",
+                    )
+
+                    gate = None
+                    msg = None
+                    if event == "input" and open_gate:
+                        gate = store.create_gate(
+                            peer_id=peer_id,
+                            question=summary,
+                            task_id=task_id,
+                            options=[str(x).strip() for x in options if str(x).strip()],
+                            context_ptr=ptr,
+                            timeout_s=int(body.get("timeout_s") or 600),
+                        )
+                        notified, via = True, "gate"
+                    else:
+                        msg = store.send_message(
+                            from_peer=peer_id,
+                            to_peer="user",
+                            kind="NEEDS_USER" if event == "input" else "DONE",
+                            task_id=task_id,
+                            ptr=ptr,
+                            check_badge="input" if event == "input" else "done",
+                            summary=summary,
+                        )
+                        notified, via = notify_agent_event(
+                            event=event,
+                            peer_id=peer_id,
+                            summary=summary,
+                            task_id=task_id,
+                            ptr=ptr,
+                            dashboard_url=str(service_meta.get("url") or ""),
+                            urgency=urgency,
+                        )
+                    return self._send_json(
+                        {
+                            "ok": True,
+                            "event": event,
+                            "peer_id": peer_id,
+                            "notified": notified,
+                            "via": via,
+                            "message": msg,
+                            "gate": gate,
+                        }
+                    )
 
                 if path == "/api/gates/ask":
                     gate = store.create_gate(

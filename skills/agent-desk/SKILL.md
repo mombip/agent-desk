@@ -157,8 +157,22 @@ $DESK handoff --task T-002 --as ag-lead --to @cl-test \
   --msg "Auth logic complete; lease transferred for edge-case tests"
 ```
 
-### 4. Human Decision Gate (`needs_user`)
-When facing an irreversible action or architectural fork requiring human judgment:
+### 4. Notify User (Work Done / Input Required) & Human Decision Gate (`needs_user`)
+Any agent (Claude, Antigravity, Codex, or headless worker) can alert the user directly with an OS desktop notification (`notify-send` / `osascript`) and optional webhook (`AGENT_DESK_WEBHOOK_URL`) — even without an open task ID:
+```bash
+# Inform user that work is finished (normal urgency + records KIND:DONE on the board):
+$DESK notify --done --msg "Auth refactor complete; 14/14 tests pass" --ptr src/auth/token.py#L15-88
+
+# Inform user that input is required (critical urgency + records KIND:NEEDS_USER):
+$DESK notify --input --msg "Need API key or staging URL before running integration tests"
+
+# Ask for input with clickable UI choices (also opens a needs_user gate):
+$DESK notify --input --ptr docs/migration.md#L1-40 \
+  --options "Approve migration,Keep v1 schema" \
+  --msg "Drop legacy v1 columns now or keep dual-write?"
+```
+
+Or open a formal `needs_user` Human Decision Gate tied to a task:
 ```bash
 $DESK gate --as ag-lead --task T-002 \
   --ptr docs/migration.md#L1-40 \

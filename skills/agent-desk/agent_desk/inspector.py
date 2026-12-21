@@ -10,16 +10,19 @@ from __future__ import annotations
 
 from collections import Counter
 import ctypes
+from datetime import datetime, timezone
 import glob
+import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .protocol import parse_pointer
+from .protocol import est_tokens, parse_pointer
 
 # Bounded (path -> (mtime_ns, size, parsed_summary)) cache so polling costs <1 ms and 0 tokens
 _TRANSCRIPT_CACHE: Dict[str, Tuple[int, int, Dict[str, Any]]] = {}
@@ -1784,3 +1787,457 @@ def build_initiator_groups(
         reverse=True,
     )
     return groups
+
+
+_SUBAGENT_HEX_RE = re.compile(r"^a?[0-9a-f]{12,}$", re.IGNORECASE)
+_UDS_PID_RE = re.compile(r"/(\d+)$")
+
+
+def _parse_iso_ts(val: Any) -> float:
+    if isinstance(val, (int, float)):
+        v = float(val)
+        return v / 1000.0 if v > 1e12 else v
+    s = str(val or "").strip()
+    if not s:
+        return 0.0
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return 0.0
+
+
+def _sanitize_handle(raw: str) -> str:
+    clean = re.sub(r"[^a-zA-Z0-9_.-]+", "-", (raw or "").strip().lstrip("@")).strip("-")
+    return clean[:48]
+
+
+def _parse_claude_ipc_file(path: str) -> Dict[str, Any]:
+    """Extract native Claude Code cross-session IPC events (outbound SendMessage + inbound peer queued_command)."""
+    events: List[Dict[str, Any]] = []
+    session_id = ""
+    cwd = ""
+    try:
+        p = Path(path)
+        size = p.stat().st_size
+        max_bytes = 1048576
+        with p.open("rb") as f:
+            if size <= max_bytes:
+                raw_lines = f.read().decode("utf-8", errors="replace").splitlines()
+                start_line = 1
+            else:
+                head_chunk = f.read(8192).decode("utf-8", errors="replace")
+                for hln in head_chunk.splitlines()[:10]:
+                    try:
+                        hd = json.loads(hln)
+                        if not session_id and hd.get("sessionId"):
+                            session_id = str(hd["sessionId"])
+                        if not cwd and hd.get("cwd"):
+                            cwd = str(hd["cwd"])
+                    except Exception:
+                        pass
+                f.seek(max(0, size - max_bytes))
+                tail_bytes = f.read()
+                # Approximate line number offset for pointer previews
+                raw_lines = tail_bytes.decode("utf-8", errors="replace").splitlines()[1:]
+                start_line = 1
+
+        for idx, ln in enumerate(raw_lines, start=start_line):
+            if not ln.strip():
+                continue
+            if '"SendMessage"' not in ln and '"queued_command"' not in ln:
+                if not session_id and '"sessionId"' in ln:
+                    try:
+                        d0 = json.loads(ln)
+                        if d0.get("sessionId"):
+                            session_id = str(d0["sessionId"])
+                        if not cwd and d0.get("cwd"):
+                            cwd = str(d0["cwd"])
+                    except Exception:
+                        pass
+                continue
+            try:
+                d = json.loads(ln)
+            except Exception:
+                continue
+            if not isinstance(d, dict):
+                continue
+            if d.get("sessionId"):
+                session_id = str(d["sessionId"])
+            if d.get("cwd"):
+                cwd = str(d["cwd"])
+            ts = _parse_iso_ts(d.get("timestamp"))
+            etype = d.get("type")
+
+            # 1. Outbound Claude SendMessage (session / name cross-session IPC)
+            if etype == "assistant":
+                msg = d.get("message") if isinstance(d.get("message"), dict) else {}
+                for blk in (msg.get("content") or []):
+                    if not isinstance(blk, dict) or blk.get("type") != "tool_use" or blk.get("name") != "SendMessage":
+                        continue
+                    inp = blk.get("input") if isinstance(blk.get("input"), dict) else {}
+                    rk = str(inp.get("recipient_kind") or "").strip().lower()
+                    to_raw = str(inp.get("to") or inp.get("recipient") or "").strip()
+                    if not to_raw:
+                        continue
+                    # Skip internal subagent messages (already visualized in subagent tree)
+                    if rk == "agent" or (not rk and _SUBAGENT_HEX_RE.match(to_raw)):
+                        continue
+                    summary = str(inp.get("summary") or "").strip()
+                    body = str(inp.get("message") or inp.get("content") or summary).strip()
+                    if not summary and body:
+                        summary = " ".join(body.splitlines()[0].split())[:140]
+                    events.append(
+                        {
+                            "direction": "out",
+                            "session_id": session_id,
+                            "cwd": cwd,
+                            "to_raw": to_raw,
+                            "recipient_kind": rk or ("session" if to_raw.startswith("uds:") else "name"),
+                            "summary": summary[:160],
+                            "body": body[:1600],
+                            "ts": ts,
+                            "line_no": idx,
+                            "transcript_path": path,
+                        }
+                    )
+
+            # 2. Inbound Claude cross-session peer message (`queued_command` with `origin.kind == "peer"`)
+            elif etype == "attachment":
+                att = d.get("attachment") if isinstance(d.get("attachment"), dict) else {}
+                if att.get("type") != "queued_command":
+                    continue
+                orig = att.get("origin") if isinstance(att.get("origin"), dict) else {}
+                if orig.get("kind") != "peer":
+                    continue
+                body = str(orig.get("body") or att.get("prompt") or "").strip()
+                first_line = " ".join(body.splitlines()[0].split()) if body else "peer message"
+                events.append(
+                    {
+                        "direction": "in",
+                        "session_id": session_id,
+                        "cwd": cwd,
+                        "from_raw": str(orig.get("from") or "").strip(),
+                        "from_name": str(orig.get("name") or "").strip(),
+                        "from_pid": int(orig.get("verifiedPeerPid") or 0),
+                        "ipc_msg_id": str(orig.get("msg_id") or "").strip(),
+                        "summary": first_line[:160],
+                        "body": body[:1600],
+                        "ts": _parse_iso_ts(att.get("timestamp")) or ts,
+                        "line_no": idx,
+                        "transcript_path": path,
+                    }
+                )
+    except Exception:
+        pass
+    return {"session_id": session_id, "cwd": cwd, "events": events}
+
+
+def discover_claude_ipc_messages(
+    peers: List[Dict[str, Any]],
+    discovered: List[Dict[str, Any]],
+    *,
+    sessions_dir: Optional[Path] = None,
+    projects_dir: Optional[Path] = None,
+    max_sessions: int = 24,
+    max_messages: int = 80,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Passively discover native Claude-to-Claude cross-session IPC messages & virtual peers (read-only, 0 tokens)."""
+    sess_root = sessions_dir if sessions_dir is not None else Path(os.path.expanduser("~/.claude/sessions"))
+    proj_root = projects_dir if projects_dir is not None else Path(os.path.expanduser("~/.claude/projects"))
+
+    sid_to_handle: Dict[str, str] = {}
+    pid_to_handle: Dict[int, str] = {}
+    sock_to_handle: Dict[str, str] = {}
+    name_to_handle: Dict[str, str] = {}
+    handle_meta: Dict[str, Dict[str, Any]] = {}
+
+    # 1. Seed from adopted Agent Desk peers (highest priority for canonical names)
+    for p in peers or []:
+        pid_h = str(p.get("peer_id") or "").strip()
+        if not pid_h:
+            continue
+        if p.get("session_id"):
+            sid_to_handle[str(p["session_id"])] = pid_h
+        if p.get("pid"):
+            pid_to_handle[int(p["pid"])] = pid_h
+        name_to_handle[pid_h] = pid_h
+        handle_meta[pid_h] = {
+            "session_id": str(p.get("session_id") or ""),
+            "pid": int(p.get("pid") or 0),
+            "cwd": str(p.get("cwd") or ""),
+            "model": str(p.get("model") or ""),
+            "status": str(p.get("status") or "idle"),
+            "updated_at": float(p.get("last_seen_at") or 0.0),
+        }
+
+    # 2. Enrich from ~/.claude/sessions/*.json (maps PID, messagingSocketPath, name, formerNames -> sessionId)
+    sess_files: List[str] = []
+    if sess_root.exists():
+        sess_files = sorted(
+            glob.glob(str(sess_root / "*.json")),
+            key=lambda p: os.path.getmtime(p),
+            reverse=True,
+        )[: max_sessions * 3]
+    for sf in sess_files:
+        try:
+            meta = json.loads(Path(sf).read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        sid = str(meta.get("sessionId") or "").strip()
+        spid = int(meta.get("pid") or 0)
+        raw_name = str(meta.get("name") or "").strip()
+        handle = (
+            sid_to_handle.get(sid)
+            or pid_to_handle.get(spid)
+            or _sanitize_handle(raw_name)
+            or (f"claude-{sid[:8]}" if sid else (f"claude-pid-{spid}" if spid else ""))
+        )
+        if not handle:
+            continue
+        if sid and sid not in sid_to_handle:
+            sid_to_handle[sid] = handle
+        if spid and spid not in pid_to_handle:
+            pid_to_handle[spid] = handle
+        sock = str(meta.get("messagingSocketPath") or "").strip()
+        if sock:
+            sock_to_handle[sock] = handle
+            sock_to_handle[f"uds:{sock}"] = handle
+        if raw_name:
+            name_to_handle.setdefault(raw_name, handle)
+            name_to_handle.setdefault(_sanitize_handle(raw_name), handle)
+        for fn in (meta.get("formerNames") or []):
+            if isinstance(fn, str) and fn.strip():
+                name_to_handle.setdefault(fn.strip(), handle)
+                name_to_handle.setdefault(_sanitize_handle(fn), handle)
+        if handle not in handle_meta:
+            alive = pid_alive(spid) if spid > 0 else False
+            handle_meta[handle] = {
+                "session_id": sid,
+                "pid": spid,
+                "cwd": str(meta.get("cwd") or ""),
+                "model": "",
+                "status": str(meta.get("status") or ("active" if alive else "idle")),
+                "updated_at": _parse_iso_ts(meta.get("updatedAt")) or os.path.getmtime(sf),
+            }
+
+    # 3. Enrich from already-discovered sessions
+    for s in discovered or []:
+        if (s.get("vendor") or "").lower() != "claude":
+            continue
+        sid = str(s.get("session_id") or "").strip()
+        spid = int(s.get("pid") or 0)
+        raw_name = str(s.get("name") or "").strip()
+        handle = sid_to_handle.get(sid) or pid_to_handle.get(spid) or _sanitize_handle(raw_name) or (f"claude-{sid[:8]}" if sid else "")
+        if not handle:
+            continue
+        if sid and sid not in sid_to_handle:
+            sid_to_handle[sid] = handle
+        if spid and spid not in pid_to_handle:
+            pid_to_handle[spid] = handle
+        if raw_name:
+            name_to_handle.setdefault(raw_name, handle)
+        hm = handle_meta.setdefault(
+            handle,
+            {"session_id": sid, "pid": spid, "cwd": "", "model": "", "status": "idle", "updated_at": 0.0},
+        )
+        if not hm["cwd"] and s.get("cwd"):
+            hm["cwd"] = str(s["cwd"])
+        if not hm["model"] and (s.get("main_model") or s.get("model")):
+            hm["model"] = str(s.get("main_model") or s.get("model"))
+        hm["updated_at"] = max(float(hm["updated_at"]), float(s.get("updated_at") or 0.0))
+
+    def _resolve_target(raw_ref: str, pid_hint: int = 0, name_hint: str = "") -> str:
+        if pid_hint and pid_hint in pid_to_handle:
+            return pid_to_handle[pid_hint]
+        if raw_ref:
+            if raw_ref in sock_to_handle:
+                return sock_to_handle[raw_ref]
+            stripped = raw_ref[4:] if raw_ref.startswith("uds:") else raw_ref
+            if stripped in sock_to_handle:
+                return sock_to_handle[stripped]
+            m_pid = _UDS_PID_RE.search(stripped)
+            if m_pid:
+                p_num = int(m_pid.group(1))
+                if p_num in pid_to_handle:
+                    return pid_to_handle[p_num]
+                if name_hint:
+                    return name_to_handle.get(name_hint) or _sanitize_handle(name_hint) or f"claude-{p_num}"
+                return f"claude-{p_num}"
+            if raw_ref in name_to_handle:
+                return name_to_handle[raw_ref]
+            sh = _sanitize_handle(raw_ref)
+            if sh in name_to_handle:
+                return name_to_handle[sh]
+            if sh:
+                return sh
+        if name_hint:
+            return name_to_handle.get(name_hint) or _sanitize_handle(name_hint)
+        return f"claude-{pid_hint}" if pid_hint else ""
+
+    # 4. Collect candidate Claude transcripts (recent project transcripts + known session transcripts)
+    candidate_paths: List[str] = []
+    seen_paths: set[str] = set()
+    if proj_root.exists():
+        for tp in sorted(
+            glob.glob(str(proj_root / "*" / "*.jsonl")),
+            key=lambda p: os.path.getmtime(p),
+            reverse=True,
+        )[:max_sessions]:
+            if tp not in seen_paths:
+                seen_paths.add(tp)
+                candidate_paths.append(tp)
+
+    raw_records: List[Dict[str, Any]] = []
+    for tp in candidate_paths:
+        cache_key = f"ipc::{tp}"
+        try:
+            st = os.stat(tp)
+        except OSError:
+            continue
+        cached = _TRANSCRIPT_CACHE.get(cache_key)
+        if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            parsed = cached[2]
+        else:
+            parsed = _parse_claude_ipc_file(tp)
+            if len(_TRANSCRIPT_CACHE) > 160:
+                _TRANSCRIPT_CACHE.clear()
+            _TRANSCRIPT_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, parsed)
+
+        file_sid = parsed.get("session_id") or Path(tp).stem
+        file_handle = sid_to_handle.get(file_sid) or f"claude-{file_sid[:8]}"
+        if file_handle not in handle_meta:
+            handle_meta[file_handle] = {
+                "session_id": file_sid,
+                "pid": 0,
+                "cwd": str(parsed.get("cwd") or ""),
+                "model": "",
+                "status": "idle",
+                "updated_at": st.st_mtime,
+            }
+        for ev in parsed.get("events") or []:
+            if ev["direction"] == "out":
+                from_p = file_handle
+                to_p = _resolve_target(ev["to_raw"])
+            else:
+                from_p = _resolve_target(ev.get("from_raw") or "", ev.get("from_pid") or 0, ev.get("from_name") or "")
+                to_p = file_handle
+            if not from_p or not to_p or from_p == to_p:
+                continue
+            raw_records.append(
+                {
+                    "direction": ev["direction"],
+                    "from_peer": from_p,
+                    "to_peer": to_p,
+                    "summary": ev["summary"],
+                    "body": ev["body"],
+                    "ts": float(ev.get("ts") or st.st_mtime),
+                    "ipc_msg_id": ev.get("ipc_msg_id") or "",
+                    "ptr": f"{tp}#L{ev['line_no']}-{ev['line_no']}",
+                }
+            )
+
+    # 5. Deduplicate outbound+inbound pairs for the same Claude IPC transfer
+    raw_records.sort(key=lambda r: (r["ts"], 0 if r["direction"] == "out" else 1))
+    deduped: List[Dict[str, Any]] = []
+    seen_ipc_ids: set[str] = set()
+    for rec in raw_records:
+        imid = rec["ipc_msg_id"]
+        if imid and imid in seen_ipc_ids:
+            continue
+        merged = False
+        rec_b = " ".join((rec["body"] or rec["summary"]).split())[:64].lower()
+        for prev in reversed(deduped[-20:]):
+            if prev["from_peer"] != rec["from_peer"] or prev["to_peer"] != rec["to_peer"]:
+                continue
+            if abs(prev["ts"] - rec["ts"]) > 12.0:
+                continue
+            prev_b = " ".join((prev["body"] or prev["summary"]).split())[:64].lower()
+            if prev["direction"] != rec["direction"] and (
+                (rec_b and prev_b and (rec_b[:32] in prev_b or prev_b[:32] in rec_b))
+                or abs(prev["ts"] - rec["ts"]) <= 2.5
+            ):
+                # Prefer outbound summary (explicit SendMessage summary), keep longest body
+                if rec["direction"] == "out" and rec["summary"]:
+                    prev["summary"] = rec["summary"]
+                if len(rec["body"]) > len(prev["body"]):
+                    prev["body"] = rec["body"]
+                if imid:
+                    seen_ipc_ids.add(imid)
+                merged = True
+                break
+        if not merged:
+            if imid:
+                seen_ipc_ids.add(imid)
+            deduped.append(rec)
+
+    deduped.sort(key=lambda r: r["ts"], reverse=True)
+    deduped = deduped[:max_messages]
+
+    # 6. Format into Agent Desk message objects + virtual peers for unadopted Claude sessions
+    existing_peer_ids = {str(p.get("peer_id") or "") for p in (peers or [])}
+    ipc_messages: List[Dict[str, Any]] = []
+    ipc_participants: Dict[str, float] = {}
+
+    for rec in deduped:
+        fp = rec["from_peer"]
+        tp_id = rec["to_peer"]
+        ts = rec["ts"]
+        ipc_participants[fp] = max(ipc_participants.get(fp, 0.0), ts)
+        ipc_participants[tp_id] = max(ipc_participants.get(tp_id, 0.0), ts)
+        sig = f"{fp}|{tp_id}|{int(ts)}|{rec['summary'][:40]}".encode("utf-8", errors="ignore")
+        neg_id = -(100000 + (int(hashlib.sha1(sig).hexdigest()[:7], 16) % 899999))
+        short_ptr = Path(rec["ptr"].split("#")[0]).name + ("#" + rec["ptr"].split("#", 1)[1] if "#" in rec["ptr"] else "")
+        summary_clean = " ".join((rec["summary"] or "Claude IPC message").split())[:150]
+        wire = f"KIND:CLAUDE_IPC | TASK:- | PTR:{short_ptr} | CHECK:claude-ipc | MSG:{summary_clean}"
+        ipc_messages.append(
+            {
+                "msg_id": neg_id,
+                "from_peer": fp,
+                "to_peer": tp_id,
+                "kind": "CLAUDE_IPC",
+                "task_id": "-",
+                "ptr": rec["ptr"],
+                "check_badge": "claude-ipc",
+                "summary": summary_clean,
+                "wire_text": wire,
+                "full_body": rec["body"],
+                "source": "claude_ipc",
+                "raw_chars": len(rec["body"] or summary_clean),
+                "wire_chars": len(wire),
+                "est_tokens": est_tokens(rec["body"] or summary_clean),
+                "saved_tokens": 0,
+                "is_state_change": 1,
+                "created_at": ts,
+                "read_at": ts,
+                "delivery_ms": 0,
+            }
+        )
+
+    ipc_peers: List[Dict[str, Any]] = []
+    for pid_h, last_ts in ipc_participants.items():
+        if pid_h in existing_peer_ids:
+            continue
+        hm = handle_meta.get(pid_h) or {}
+        ipc_peers.append(
+            {
+                "peer_id": pid_h,
+                "vendor": "claude",
+                "role": "lead",
+                "transport": "claude_ipc",
+                "session_id": hm.get("session_id") or "",
+                "pid": int(hm.get("pid") or 0),
+                "cwd": hm.get("cwd") or "",
+                "git_branch": "",
+                "model": hm.get("model") or _default_claude_model(),
+                "status": hm.get("status") or "idle",
+                "last_seen_at": max(float(hm.get("updated_at") or 0.0), last_ts),
+                "unread_count": 0,
+            }
+        )
+
+    return ipc_messages, ipc_peers

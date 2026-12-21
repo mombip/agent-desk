@@ -355,6 +355,21 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
   .flow-time-readout.is-live {
     border-color: rgba(70, 136, 82, 0.45); color: #8fc198;
   }
+  .flow-start-picker {
+    position: relative; display: inline-flex; align-items: center; gap: 2px;
+  }
+  .flow-cal-btn {
+    position: relative; overflow: hidden;
+    display: inline-flex; align-items: center; justify-content: center;
+    padding: 1px 4px; height: 21px; border-radius: 3px;
+    background: #13161b; border: 1px solid #2b303a; color: var(--fg-main);
+    font-size: 11px; line-height: 1; cursor: pointer;
+  }
+  .flow-cal-btn:hover { border-color: var(--border-strong); background: #1d222b; color: var(--fg-bright); }
+  .flow-cal-input {
+    position: absolute; inset: 0; width: 100%; height: 100%;
+    opacity: 0; cursor: pointer; color-scheme: dark; border: 0; margin: 0; padding: 0;
+  }
   .flow-time-track-wrap {
     flex: 1; min-width: 160px; height: 34px; position: relative;
     cursor: pointer; user-select: none;
@@ -634,6 +649,8 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
   .msg-item.kind-NEEDS_USER, .msg-item.kind-QUESTION, .msg-item.kind-NEED_DATA { border-left-color: var(--amber); }
   .msg-item.kind-BLOCKED, .msg-item.kind-ERROR { border-left-color: var(--red); }
   .msg-item.kind-DISPATCH { border-left-color: #6292d9; }
+  .msg-item.kind-CLAUDE_IPC { border-left-color: #b98462; }
+  .badge-claude-ipc { background: rgba(185, 132, 98, 0.14); color: #cfa07e; border: 1px solid rgba(185, 132, 98, 0.32); }
   .msg-wire {
     font-family: var(--mono); font-size: 11px; color: var(--fg-bright);
     word-break: break-word; line-height: 1.45; margin-top: 4px;
@@ -846,10 +863,22 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       <!-- 1. INTERACTIVE SVG FLOWCHART & INTRA-AGENT ACTIVITY REGION -->
       <section class="flowchart-region" id="flowchartRegion">
         <div class="flow-left-col">
-          <!-- TOP TIME AXIS WITH EVENT MARKS & DUAL FROM/TO SLIDERS (Default: Last 26h) -->
+          <!-- TOP TIME AXIS WITH EVENT MARKS & DUAL FROM/TO SLIDERS (Default: 3d stripe, 26h window) -->
           <div class="flow-time-bar" id="flowTimeAxisBar">
             <div class="flow-time-meta">
-              <span class="flow-time-readout" id="flowTimeFromLbl" title="Selected 'From' start time">--:--</span>
+              <div class="time-preset-group" title="Timeline stripe max history span (default: 3 days)">
+                <button type="button" class="time-preset-btn" id="axisSpanBtnFull" onclick="setFlowAxisSpan('full')">Full</button>
+                <button type="button" class="time-preset-btn" id="axisSpanBtn7d" onclick="setFlowAxisSpan('7d')">7d</button>
+                <button type="button" class="time-preset-btn active" id="axisSpanBtn3d" onclick="setFlowAxisSpan('3d')">3d</button>
+                <button type="button" class="time-preset-btn" id="axisSpanBtn1d" onclick="setFlowAxisSpan('1d')">1d</button>
+              </div>
+              <span class="flow-start-picker" title="Start date &amp; time (click to pick from calendar)">
+                <span class="flow-time-readout" id="flowTimeFromLbl" style="cursor:pointer" onclick="openFlowStartCalendar()">--:--</span>
+                <span class="flow-cal-btn" title="Choose start date &amp; time from calendar">
+                  &#128197;
+                  <input type="datetime-local" id="flowStartDateInput" class="flow-cal-input" onchange="onFlowStartDateChange(this.value)" />
+                </span>
+              </span>
               <span>&rarr;</span>
               <span class="flow-time-readout is-live" id="flowTimeToLbl" style="cursor:pointer" onclick="resumeFlowTimeFollow()" title="Selected 'To' end time (click to resume LIVE follow)">LIVE</span>
               <span class="badge badge-count" id="flowTimeCountBadge" title="Events inside selected From..To time span">0/0</span>
@@ -873,9 +902,13 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
 
           <div class="flow-canvas-wrap" id="flowCanvasWrap">
             <div class="flow-legend">
-              <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;color:var(--fg-bright)" title="Bundle multiple messages between the same pair of nodes into one aggregated connection line">
+              <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;color:var(--fg-bright)" title="Bundle all messages between the same pair of nodes into one connection line">
                 <input type="checkbox" id="aggEdgesChk" checked onchange="setFlowAggregateEdges(this.checked)" />
                 Aggregate
+              </label>
+              <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;color:var(--fg-bright)" title="Aggregate each message/request with its response(s) while keeping distinct messages as separate paths">
+                <input type="checkbox" id="pairReqRespChk" onchange="setFlowPairReqResp(this.checked)" />
+                Pair req+resp
               </label>
               <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;color:var(--fg-bright)" title="Show native subagents on diagrams">
                 <input type="checkbox" id="showSubagentsChk" checked onchange="setSharedShowSubagents(this.checked)" />
@@ -1291,8 +1324,11 @@ let SEQ_PAN = {x: 0, y: 0};
 let LAST_FLOW_VB = {x: 0, y: 0, w: 0, h: 0, initialized: false};
 let CANVAS_PAN = null;
 const DEFAULT_FLOW_SPAN_SECONDS = 26 * 3600; // Default Flowchart visibility time span: last 26 hours
+const DEFAULT_AXIS_SPAN_MODE = '3d';         // Default timeline stripe max history: 3 days
+const AXIS_SPAN_SECONDS = { full: null, '7d': 7 * 86400, '3d': 3 * 86400, '1d': 1 * 86400 };
 let FLOW_TIME_FILTER = {
   preset: '26h',             // '1h' | '26h' (default) | 'all' | 'custom'
+  axisSpanMode: DEFAULT_AXIS_SPAN_MODE, // 'full' | '7d' | '3d' (default) | '1d'
   fromRelS: 26 * 3600,       // rolling relative lookback in seconds when non-null (default: 26h)
   fromTs: null,              // explicit start timestamp when preset === 'custom'
   toTs: null,                // null when followTo === true => follows live time automatically
@@ -1307,6 +1343,7 @@ let FLOW_TIME_DRAG = null;
 let LAST_CANVAS_PAN_END_MS = 0;
 let SPACE_PAN_HELD = false;
 let FLOW_AGGREGATE_EDGES = true;
+let FLOW_PAIR_REQ_RESP = false;
 let FLOW_MAXIMIZED = false;
 let FLOW_PREV_PANE_SIZES = null;
 let FLOW_DRAG = null;
@@ -1334,6 +1371,8 @@ let LAST_SEQ_RENDER_META = {groupKey: '', orderedActors: [], actorX: new Map(), 
         if (typeof saved.zoom === 'number' && saved.zoom >= 0.45 && saved.zoom <= 2.4) FLOW_ZOOM = saved.zoom;
         if (typeof saved.seqZoom === 'number' && saved.seqZoom >= 0.45 && saved.seqZoom <= 2.4) SEQ_ZOOM = saved.seqZoom;
         if (typeof saved.aggEdges === 'boolean') FLOW_AGGREGATE_EDGES = saved.aggEdges;
+        if (typeof saved.pairReqResp === 'boolean') FLOW_PAIR_REQ_RESP = saved.pairReqResp;
+        if (FLOW_PAIR_REQ_RESP && FLOW_AGGREGATE_EDGES) FLOW_AGGREGATE_EDGES = false;
       }
       const seqSaved = JSON.parse(localStorage.getItem('agent_desk_seq_order_v1') || '{}');
       if (seqSaved && typeof seqSaved === 'object') {
@@ -1342,6 +1381,10 @@ let LAST_SEQ_RENDER_META = {groupKey: '', orderedActors: [], actorX: new Map(), 
       const savedInactiveMode = localStorage.getItem('agent_desk_inactive_mode');
       if (savedInactiveMode === 'remove' || savedInactiveMode === 'grayout') {
         FLOW_TIME_FILTER.inactiveMode = savedInactiveMode;
+      }
+      const savedAxisSpan = localStorage.getItem('agent_desk_axis_span_v1');
+      if (savedAxisSpan && Object.prototype.hasOwnProperty.call(AXIS_SPAN_SECONDS, savedAxisSpan)) {
+        FLOW_TIME_FILTER.axisSpanMode = savedAxisSpan;
       }
       const panes = JSON.parse(localStorage.getItem('agent_desk_pane_sizes_v1') || '{}');
       if (panes && typeof panes === 'object' && document.documentElement && document.documentElement.style) {
@@ -1362,7 +1405,8 @@ function saveFlowLayout() {
         size: FLOW_NODE_SIZE,
         zoom: FLOW_ZOOM,
         seqZoom: SEQ_ZOOM,
-        aggEdges: FLOW_AGGREGATE_EDGES
+        aggEdges: FLOW_AGGREGATE_EDGES,
+        pairReqResp: FLOW_PAIR_REQ_RESP
       }));
     }
   } catch (e) {}
@@ -1429,8 +1473,24 @@ function startSeqActorDrag(ev, actorId) {
 
 function setFlowAggregateEdges(checked) {
   FLOW_AGGREGATE_EDGES = Boolean(checked);
+  if (FLOW_AGGREGATE_EDGES) FLOW_PAIR_REQ_RESP = false;
   const chk = document.getElementById('aggEdgesChk');
   if (chk && chk.checked !== FLOW_AGGREGATE_EDGES) chk.checked = FLOW_AGGREGATE_EDGES;
+  const pchk = document.getElementById('pairReqRespChk');
+  if (pchk && pchk.checked !== FLOW_PAIR_REQ_RESP) pchk.checked = FLOW_PAIR_REQ_RESP;
+  saveFlowLayout();
+  if (STATE && (VIEW_MODE === 'flowchart' || VIEW_MODE === 'split')) {
+    renderFlowchartAndSequence(STATE);
+  }
+}
+
+function setFlowPairReqResp(checked) {
+  FLOW_PAIR_REQ_RESP = Boolean(checked);
+  if (FLOW_PAIR_REQ_RESP) FLOW_AGGREGATE_EDGES = false;
+  const chk = document.getElementById('aggEdgesChk');
+  if (chk && chk.checked !== FLOW_AGGREGATE_EDGES) chk.checked = FLOW_AGGREGATE_EDGES;
+  const pchk = document.getElementById('pairReqRespChk');
+  if (pchk && pchk.checked !== FLOW_PAIR_REQ_RESP) pchk.checked = FLOW_PAIR_REQ_RESP;
   saveFlowLayout();
   if (STATE && (VIEW_MODE === 'flowchart' || VIEW_MODE === 'split')) {
     renderFlowchartAndSequence(STATE);
@@ -1493,6 +1553,80 @@ function syncTimePresetButtons() {
     const btn = document.getElementById(id);
     if (btn) btn.classList.toggle('active', p === k);
   });
+  syncAxisSpanButtons();
+}
+
+function syncAxisSpanButtons() {
+  const m = FLOW_TIME_FILTER.axisSpanMode || DEFAULT_AXIS_SPAN_MODE;
+  const map = {full: 'axisSpanBtnFull', '7d': 'axisSpanBtn7d', '3d': 'axisSpanBtn3d', '1d': 'axisSpanBtn1d'};
+  Object.entries(map).forEach(([k, id]) => {
+    const btn = document.getElementById(id);
+    if (btn) btn.classList.toggle('active', m === k);
+  });
+}
+
+function setFlowAxisSpan(mode) {
+  const eff = Object.prototype.hasOwnProperty.call(AXIS_SPAN_SECONDS, mode) ? mode : DEFAULT_AXIS_SPAN_MODE;
+  FLOW_TIME_FILTER.axisSpanMode = eff;
+  const spanSec = AXIS_SPAN_SECONDS[eff];
+  if (spanSec != null && FLOW_TIME_FILTER.fromTs != null) {
+    const nowSec = Date.now() / 1000;
+    const minAllowed = nowSec - spanSec;
+    if (FLOW_TIME_FILTER.fromTs < minAllowed) {
+      FLOW_TIME_FILTER.fromTs = minAllowed;
+    }
+  }
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('agent_desk_axis_span_v1', eff);
+    }
+  } catch (e) {}
+  syncAxisSpanButtons();
+  if (STATE) {
+    if (VIEW_MODE === 'flowchart' || VIEW_MODE === 'split') renderFlowchartAndSequence(STATE);
+    if (VIEW_MODE === 'sequence') renderSequenceDiagram(STATE);
+    renderSessions(STATE);
+  }
+}
+
+function fmtLocalDatetimeInput(ts) {
+  if (!ts) return '';
+  const dt = new Date(ts * 1000);
+  const pad2 = n => String(n).padStart(2, '0');
+  return `${dt.getFullYear()}-${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())}T${pad2(dt.getHours())}:${pad2(dt.getMinutes())}`;
+}
+
+function openFlowStartCalendar() {
+  const inp = document.getElementById('flowStartDateInput');
+  if (!inp) return;
+  try {
+    if (typeof inp.showPicker === 'function') {
+      inp.showPicker();
+      return;
+    }
+  } catch (e) {}
+  if (typeof inp.focus === 'function') inp.focus();
+  if (typeof inp.click === 'function') inp.click();
+}
+
+function onFlowStartDateChange(val) {
+  if (!val) return;
+  const ms = Date.parse(val);
+  if (!Number.isFinite(ms)) return;
+  const pickedTs = ms / 1000;
+  FLOW_TIME_FILTER.fromRelS = null;
+  FLOW_TIME_FILTER.fromTs = pickedTs;
+  FLOW_TIME_FILTER.preset = 'custom';
+  if (!FLOW_TIME_FILTER.followTo && FLOW_TIME_FILTER.toTs != null && FLOW_TIME_FILTER.toTs < pickedTs) {
+    FLOW_TIME_FILTER.followTo = true;
+    FLOW_TIME_FILTER.toTs = null;
+  }
+  syncTimePresetButtons();
+  if (STATE) {
+    if (VIEW_MODE === 'flowchart' || VIEW_MODE === 'split') renderFlowchartAndSequence(STATE);
+    if (VIEW_MODE === 'sequence') renderSequenceDiagram(STATE);
+    renderSessions(STATE);
+  }
 }
 
 function computeTimeBoundsAndWindow(data, explicitTsList) {
@@ -1513,14 +1647,22 @@ function computeTimeBoundsAndWindow(data, explicitTsList) {
         (a.subagents || []).forEach(sb => { if (sb.updated_at > 0) tsArr.push(sb.updated_at); });
       });
     }
-    if (tsArr.length) {
+    axisMaxTs = tsArr.length ? Math.max(Math.max(...tsArr), nowSec) : nowSec;
+    const spanMode = FLOW_TIME_FILTER.axisSpanMode || DEFAULT_AXIS_SPAN_MODE;
+    const maxSpanSec = Object.prototype.hasOwnProperty.call(AXIS_SPAN_SECONDS, spanMode)
+      ? AXIS_SPAN_SECONDS[spanMode]
+      : (3 * 86400);
+    if (maxSpanSec != null) {
+      axisMinTs = axisMaxTs - maxSpanSec;
+    } else if (tsArr.length) {
       axisMinTs = Math.min(...tsArr);
-      axisMaxTs = Math.max(Math.max(...tsArr), nowSec);
-      if (axisMaxTs - axisMinTs < 15) axisMinTs = axisMaxTs - 60;
     } else {
-      axisMaxTs = nowSec;
-      axisMinTs = nowSec - DEFAULT_FLOW_SPAN_SECONDS;
+      axisMinTs = axisMaxTs - 3 * 86400;
     }
+    if (FLOW_TIME_FILTER.fromTs != null && FLOW_TIME_FILTER.fromTs < axisMinTs) {
+      axisMinTs = FLOW_TIME_FILTER.fromTs;
+    }
+    if (axisMaxTs - axisMinTs < 15) axisMinTs = axisMaxTs - 60;
   }
 
   const effTo = (FLOW_TIME_FILTER.followTo || FLOW_TIME_FILTER.toTs == null)
@@ -1779,6 +1921,11 @@ function renderFlowTimelineAxis(allEvents, effFrom, effTo, axisMinTs, axisMaxTs,
 
   if (fromLbl) {
     fromLbl.textContent = fmtTimelineStamp(effFrom, multiDay, true);
+  }
+  const startInp = document.getElementById('flowStartDateInput');
+  if (startInp && document.activeElement !== startInp) {
+    const wantVal = fmtLocalDatetimeInput(effFrom);
+    if (startInp.value !== wantVal) startInp.value = wantVal;
   }
   if (toLbl) {
     toLbl.textContent = isLive
@@ -3122,6 +3269,10 @@ function renderFlowchartAndSequence(data) {
   if (aggChkEl && aggChkEl.checked !== FLOW_AGGREGATE_EDGES) {
     aggChkEl.checked = FLOW_AGGREGATE_EDGES;
   }
+  const pairChkEl = document.getElementById('pairReqRespChk');
+  if (pairChkEl && pairChkEl.checked !== FLOW_PAIR_REQ_RESP) {
+    pairChkEl.checked = FLOW_PAIR_REQ_RESP;
+  }
 
   const tasksById = new Map(tasks.map(t => [t.task_id, t]));
   const msgDispatchTasks = new Set();
@@ -3246,6 +3397,7 @@ function renderFlowchartAndSequence(data) {
   const kindColors = {
     DISPATCH: '#6292d9', PROMPT: '#e0af68', VERDICT: '#54a362', DONE: '#54a362', RESPONSE: '#54a362',
     CONTRACT: '#7d8697', HANDOFF: '#7d8697', SUBAGENT: '#7d8697',
+    CLAUDE_IPC: '#b98462',
     NEEDS_USER: '#dd953e', QUESTION: '#dd953e', NEED_DATA: '#dd953e',
     ANSWER: '#54a362', BLOCKED: '#eb6161', ERROR: '#eb6161'
   };
@@ -3491,7 +3643,161 @@ function renderFlowchartAndSequence(data) {
   const visibleRawCommEdges = rawCommEdges.filter(ce => nodePos.has(ce.from) && nodePos.has(ce.to));
 
   const renderedEdges = [];
-  if (!FLOW_AGGREGATE_EDGES) {
+
+  function buildAggregatedEdgeObj(grp, pairKey, aggKey, explicitCaller, explicitCallee) {
+    if (grp.length === 1) {
+      const ce = grp[0];
+      const singleObj = {
+        ...ce,
+        pairKey,
+        isAggregated: false,
+        bidirectional: false,
+        fwdCount: 1,
+        revCount: 0,
+        count: 1,
+        taskIds: ce.task_id ? [ce.task_id] : [],
+        totalTokens: ce.est_tokens || 0,
+        errCount: (ce.kind === 'ERROR' || ce.kind === 'BLOCKED') ? 1 : 0,
+        comms: [ce]
+      };
+      if (SELECTED_ITEM_KEY === ('edge:' + aggKey)) {
+        SELECTED_ITEM_KEY = 'edge:' + ce.key;
+      }
+      return singleObj;
+    }
+
+    // Determine caller -> callee direction so the single arrowhead ALWAYS points from caller to callee!
+    const [idA, idB] = pairKey.split('<->');
+    const pA = nodePos.get(idA);
+    const pB = nodePos.get(idB);
+    const aInit = Boolean(pA && pA.node && pA.node.is_initiator);
+    const bInit = Boolean(pB && pB.node && pB.node.is_initiator);
+    const firstDispatch = grp.find(x => x.kind === 'DISPATCH');
+    let primaryFrom = explicitCaller || (firstDispatch ? firstDispatch.from : grp[0].from);
+    let primaryTo = explicitCallee || (firstDispatch ? firstDispatch.to : grp[0].to);
+    if (!explicitCaller && !firstDispatch) {
+      if (aInit && !bInit) { primaryFrom = idA; primaryTo = idB; }
+      else if (bInit && !aInit) { primaryFrom = idB; primaryTo = idA; }
+    }
+
+    let fwdList = grp.filter(x => x.from === primaryFrom && x.to === primaryTo);
+    let revList = grp.filter(x => x.from === primaryTo && x.to === primaryFrom);
+    if (fwdList.length === 0 && revList.length > 0) {
+      const tmp = primaryFrom; primaryFrom = primaryTo; primaryTo = tmp;
+      fwdList = revList; revList = [];
+    }
+    const bidirectional = fwdList.length > 0 && revList.length > 0;
+    const taskIds = Array.from(new Set(grp.map(x => x.task_id).filter(Boolean)));
+    const totalTokens = grp.reduce((acc, x) => acc + (x.est_tokens || 0), 0);
+    const anyRunning = grp.some(x => x.running) || (FLOW_TIME_FILTER.followTo && taskIds.some(tid => (tasksById.get(tid) || {}).status === 'running'));
+    const errCount = grp.filter(x => x.kind === 'ERROR' || x.kind === 'BLOCKED').length;
+    const needCount = grp.filter(x => ['NEED_DATA', 'NEEDS_USER', 'QUESTION'].includes(x.kind)).length;
+    const latest = grp[grp.length - 1];
+    const domKind = anyRunning ? 'DISPATCH' : latest.kind;
+    const fwdLast = fwdList[fwdList.length - 1];
+    const endMarkerKind = anyRunning ? 'DISPATCH' : (fwdLast ? fwdLast.kind : domKind);
+
+    const dirSym = bidirectional ? '⇄' : '→';
+    const taskPart = taskIds.length === 1 ? taskIds[0] : (taskIds.length > 1 ? `${taskIds.length} tasks` : `${totalTokens}t`);
+    const stateSuffix = anyRunning
+      ? ' · run'
+      : (errCount > 0 && domKind !== 'ERROR' && domKind !== 'BLOCKED' ? ` · ${errCount}!` : '');
+    if (grp.some(c => SELECTED_ITEM_KEY === ('edge:' + c.key))) {
+      SELECTED_ITEM_KEY = 'edge:' + aggKey;
+    }
+    const latestWithPtr = grp.slice().reverse().find(x => x.ptr) || latest;
+    const reqSnippet = (fwdList[0] && (fwdList[0].raw_summary || fwdList[0].summary))
+      ? String(fwdList[0].raw_summary || fwdList[0].summary).slice(0, 22)
+      : '';
+    const isUserDirected = pairKey.startsWith('userdir:');
+    const nounWord = primaryFrom === 'user' ? 'prompts' : (primaryTo === 'user' ? 'responses' : 'msgs');
+    const isPaired = aggKey.startsWith('pair:');
+    const labelPrefix = isPaired ? `${dirSym} ${grp.length}m` : `${dirSym} ${grp.length} ${nounWord}`;
+    const labelRest = isPaired && !taskIds.length && reqSnippet
+      ? ` · ${reqSnippet}${stateSuffix}`
+      : ` · ${taskPart}${stateSuffix}`;
+    return {
+      key: aggKey,
+      pairKey,
+      from: primaryFrom,
+      to: primaryTo,
+      isAggregated: true,
+      bidirectional,
+      fwdCount: fwdList.length,
+      revCount: revList.length,
+      count: grp.length,
+      taskIds,
+      totalTokens,
+      errCount,
+      needCount,
+      comms: grp,
+      kind: anyRunning ? (primaryFrom === 'user' ? 'PROMPT' : 'DISPATCH') : domKind,
+      endMarkerKind,
+      labelPrefix,
+      labelRest,
+      label: `${labelPrefix}${labelRest}`,
+      summary: `@${primaryFrom} ${dirSym} @${primaryTo}: ${grp.length} ${nounWord} (${totalTokens} tok)`,
+      running: anyRunning,
+      dashed: Boolean(primaryTo === 'user' && !anyRunning),
+      ptr: latestWithPtr ? (latestWithPtr.ptr || '') : '',
+      ws: latestWithPtr ? (latestWithPtr.ws || '') : ''
+    };
+  }
+
+  function splitPairIntoExchanges(grp, pairKey) {
+    const exchanges = [];
+    const taskExMap = new Map();
+    let openFreeEx = null;
+    const RESP_KINDS = new Set(['ANSWER', 'VERDICT', 'DONE', 'RESPONSE']);
+    const INIT_KINDS = new Set(['DISPATCH', 'QUESTION', 'CONTRACT', 'PROMPT']);
+    grp.forEach(ce => {
+      if (ce.task_id && ce.task_id !== '-') {
+        let ex = taskExMap.get(ce.task_id);
+        if (!ex) {
+          const isRespOnly = RESP_KINDS.has(ce.kind);
+          ex = {
+            id: `pair:${pairKey}:task:${ce.task_id}`,
+            caller: isRespOnly ? ce.to : ce.from,
+            callee: isRespOnly ? ce.from : ce.to,
+            comms: []
+          };
+          taskExMap.set(ce.task_id, ex);
+          exchanges.push(ex);
+        } else if (ce.kind === 'DISPATCH') {
+          ex.caller = ce.from;
+          ex.callee = ce.to;
+        }
+        ex.comms.push(ce);
+        return;
+      }
+      // Non-task message (e.g. CLAUDE_IPC, QUESTION/ANSWER, HANDOFF):
+      // A reverse-direction message attaches as response to the open exchange unless it is a new initiation
+      // (explicit DISPATCH/QUESTION, or arriving >60s after an already-answered exchange).
+      const isReverseOfOpen = Boolean(openFreeEx && ce.from === openFreeEx.callee && ce.to === openFreeEx.caller);
+      const isNewIncomingInit = isReverseOfOpen && (
+        INIT_KINDS.has(ce.kind)
+        || (openFreeEx.hasResp && ((ce.ts || 0) - (openFreeEx.lastTs || 0)) > 60)
+      );
+      if (isReverseOfOpen && !isNewIncomingInit) {
+        openFreeEx.comms.push(ce);
+        openFreeEx.hasResp = true;
+        openFreeEx.lastTs = ce.ts || openFreeEx.lastTs || 0;
+      } else {
+        openFreeEx = {
+          id: `pair:${pairKey}:ex:${exchanges.length}`,
+          caller: ce.from,
+          callee: ce.to,
+          hasResp: false,
+          lastTs: ce.ts || 0,
+          comms: [ce]
+        };
+        exchanges.push(openFreeEx);
+      }
+    });
+    return exchanges;
+  }
+
+  if (!FLOW_AGGREGATE_EDGES && !FLOW_PAIR_REQ_RESP) {
     visibleRawCommEdges.forEach(ce => {
       renderedEdges.push({
         ...ce,
@@ -3506,7 +3812,26 @@ function renderFlowchartAndSequence(data) {
         comms: [ce]
       });
     });
+  } else if (FLOW_PAIR_REQ_RESP) {
+    // Pair each request/message with its response(s), keeping distinct messages/tasks as separate paths!
+    const pairBuckets = new Map();
+    visibleRawCommEdges.forEach(ce => {
+      const pairKey = [ce.from, ce.to].sort().join('<->');
+      if (!pairBuckets.has(pairKey)) pairBuckets.set(pairKey, []);
+      pairBuckets.get(pairKey).push(ce);
+    });
+    pairBuckets.forEach((grp, pairKey) => {
+      if (pairKey.startsWith('userdir:')) {
+        renderedEdges.push(buildAggregatedEdgeObj(grp, pairKey, `agg:${pairKey}`, grp[0].from, grp[0].to));
+        return;
+      }
+      const exchanges = splitPairIntoExchanges(grp, pairKey);
+      exchanges.forEach(ex => {
+        renderedEdges.push(buildAggregatedEdgeObj(ex.comms, pairKey, ex.id, ex.caller, ex.callee));
+      });
+    });
   } else {
+    // Full Aggregate: aggregate all outgoing initiations (+ their responses) and all incoming initiations (+ their responses) as SEPARATE directed aggregates!
     const pairBuckets = new Map();
     visibleRawCommEdges.forEach(ce => {
       // Keep User Input -> Agent (Message) and Agent -> User Input (Response) as distinct directed edges!
@@ -3517,103 +3842,24 @@ function renderFlowchartAndSequence(data) {
     });
 
     pairBuckets.forEach((grp, pairKey) => {
-      if (grp.length === 1) {
-        const ce = grp[0];
-        const singleObj = {
-          ...ce,
-          pairKey,
-          isAggregated: false,
-          bidirectional: false,
-          fwdCount: 1,
-          revCount: 0,
-          count: 1,
-          taskIds: ce.task_id ? [ce.task_id] : [],
-          totalTokens: ce.est_tokens || 0,
-          errCount: (ce.kind === 'ERROR' || ce.kind === 'BLOCKED') ? 1 : 0,
-          comms: [ce]
-        };
-        if (SELECTED_ITEM_KEY === ('edge:agg:' + pairKey)) {
-          SELECTED_ITEM_KEY = 'edge:' + ce.key;
-        }
-        renderedEdges.push(singleObj);
+      if (pairKey.startsWith('userdir:')) {
+        renderedEdges.push(buildAggregatedEdgeObj(grp, pairKey, `agg:${pairKey}`, grp[0].from, grp[0].to));
         return;
       }
-
-      // Multiple communications -> bundle into 1 aggregated connection line (directed for user message vs response)!
-      const isUserDirected = pairKey.startsWith('userdir:');
-      let primaryFrom = grp[0].from;
-      let primaryTo = grp[0].to;
-      if (!isUserDirected) {
-        const [idA, idB] = pairKey.split('<->');
-        const pA = nodePos.get(idA);
-        const pB = nodePos.get(idB);
-        const aInit = Boolean(pA && pA.node && pA.node.is_initiator);
-        const bInit = Boolean(pB && pB.node && pB.node.is_initiator);
-        if (aInit && !bInit) { primaryFrom = idA; primaryTo = idB; }
-        else if (bInit && !aInit) { primaryFrom = idB; primaryTo = idA; }
-        else if (pA && pB && (pA.x + pA.w / 2) !== (pB.x + pB.w / 2)) {
-          primaryFrom = (pA.x + pA.w / 2) < (pB.x + pB.w / 2) ? idA : idB;
-          primaryTo = primaryFrom === idA ? idB : idA;
+      const exchanges = splitPairIntoExchanges(grp, pairKey);
+      const dirBuckets = new Map();
+      exchanges.forEach(ex => {
+        const dirKey = `${ex.caller}->${ex.callee}`;
+        if (!dirBuckets.has(dirKey)) {
+          dirBuckets.set(dirKey, {caller: ex.caller, callee: ex.callee, comms: []});
         }
-      }
-      let fwdList = grp.filter(x => x.from === primaryFrom && x.to === primaryTo);
-      let revList = grp.filter(x => x.from === primaryTo && x.to === primaryFrom);
-      if (fwdList.length === 0 && revList.length > 0) {
-        const tmp = primaryFrom; primaryFrom = primaryTo; primaryTo = tmp;
-        fwdList = revList; revList = [];
-      }
-      const bidirectional = fwdList.length > 0 && revList.length > 0;
-      const taskIds = Array.from(new Set(grp.map(x => x.task_id).filter(Boolean)));
-      const totalTokens = grp.reduce((acc, x) => acc + (x.est_tokens || 0), 0);
-      const anyRunning = grp.some(x => x.running) || (
-        FLOW_TIME_FILTER.followTo && (!isUserDirected || primaryFrom === 'user') && taskIds.some(tid => (tasksById.get(tid) || {}).status === 'running')
-      );
-      const errCount = grp.filter(x => x.kind === 'ERROR' || x.kind === 'BLOCKED').length;
-      const needCount = grp.filter(x => ['NEED_DATA', 'NEEDS_USER', 'QUESTION'].includes(x.kind)).length;
-      const latest = grp[grp.length - 1];
-      const domKind = anyRunning ? (primaryFrom === 'user' ? 'PROMPT' : 'DISPATCH') : latest.kind;
-      const fwdLast = fwdList[fwdList.length - 1];
-      const revLast = revList[revList.length - 1];
-      const endMarkerKind = anyRunning ? domKind : (fwdLast ? fwdLast.kind : domKind);
-      const startMarkerKind = revLast ? revLast.kind : domKind;
-
-      const dirSym = bidirectional ? '⇄' : '→';
-      const nounWord = primaryFrom === 'user' ? 'prompts' : (primaryTo === 'user' ? 'responses' : 'msgs');
-      const taskPart = taskIds.length === 1 ? taskIds[0] : (taskIds.length > 1 ? `${taskIds.length} tasks` : `${totalTokens}t`);
-      const stateSuffix = anyRunning
-        ? ' · run'
-        : (errCount > 0 && domKind !== 'ERROR' && domKind !== 'BLOCKED' ? ` · ${errCount}!` : '');
-      const aggKey = `agg:${pairKey}`;
-      if (grp.some(c => SELECTED_ITEM_KEY === ('edge:' + c.key))) {
-        SELECTED_ITEM_KEY = 'edge:' + aggKey;
-      }
-      const latestWithPtr = grp.slice().reverse().find(x => x.ptr) || latest;
-      renderedEdges.push({
-        key: aggKey,
-        pairKey,
-        from: primaryFrom,
-        to: primaryTo,
-        isAggregated: true,
-        bidirectional,
-        fwdCount: fwdList.length,
-        revCount: revList.length,
-        count: grp.length,
-        taskIds,
-        totalTokens,
-        errCount,
-        needCount,
-        comms: grp,
-        kind: domKind,
-        startMarkerKind,
-        endMarkerKind,
-        labelPrefix: `${dirSym} ${grp.length} ${nounWord}`,
-        labelRest: ` · ${taskPart}${stateSuffix}`,
-        label: `${dirSym} ${grp.length} ${nounWord} · ${taskPart}${stateSuffix}`,
-        summary: `@${primaryFrom} ${dirSym} @${primaryTo}: ${grp.length} ${nounWord} (${totalTokens} tok)`,
-        running: anyRunning,
-        dashed: Boolean(primaryTo === 'user' && !anyRunning),
-        ptr: latestWithPtr ? (latestWithPtr.ptr || '') : '',
-        ws: latestWithPtr ? (latestWithPtr.ws || '') : ''
+        dirBuckets.get(dirKey).comms.push(...ex.comms);
+      });
+      dirBuckets.forEach((bucket, dirKey) => {
+        bucket.comms.sort((a, b) => (a.ts - b.ts) || ((a.msg_id || 0) - (b.msg_id || 0)));
+        renderedEdges.push(
+          buildAggregatedEdgeObj(bucket.comms, pairKey, `agg:${dirKey}`, bucket.caller, bucket.callee)
+        );
       });
     });
   }
@@ -3814,9 +4060,8 @@ function renderFlowchartAndSequence(data) {
       ? 'stroke-dasharray="3 3"'
       : ((!e.running && e.isCrossGroup) ? 'stroke-dasharray="7 3"' : '');
     const endMk = isSel ? 'SELECTED' : (e.endMarkerKind || e.kind);
-    const startMkAttr = (e.isAggregated && e.bidirectional)
-      ? `marker-start="url(#arrow-${esc(isSel ? 'SELECTED' : (e.startMarkerKind || e.kind))})"`
-      : '';
+    // Always keep only ONE arrowhead pointing from caller (from) to callee (to), even when aggregated!
+    const startMkAttr = '';
     const lblTextInner = e.isAggregated && e.labelPrefix
       ? `<tspan fill="${isSel ? '#a3c3ff' : '#b7beca'}" font-weight="700">${esc(crossTag + e.labelPrefix)}</tspan>${esc(e.labelRest || '')}`
       : esc(effLabel);
@@ -4500,7 +4745,7 @@ function renderSequenceDiagram(data) {
 
   const kindColors = {
     DISPATCH: '#6292d9', PROMPT: '#e0af68', VERDICT: '#54a362', DONE: '#54a362', RESPONSE: '#54a362',
-    CONTRACT: '#7d8697', HANDOFF: '#7d8697',
+    CONTRACT: '#7d8697', HANDOFF: '#7d8697', CLAUDE_IPC: '#b98462',
     NEEDS_USER: '#dd953e', QUESTION: '#dd953e', NEED_DATA: '#dd953e',
     ANSWER: '#54a362', BLOCKED: '#eb6161', ERROR: '#eb6161'
   };
@@ -4793,6 +5038,7 @@ function renderMessages(messages) {
             <span style="color:var(--fg-main)">@${esc(tDisp)}</span>
           </div>
           <div style="display:flex;align-items:center;gap:4px">
+            ${(m.kind === 'CLAUDE_IPC' || m.source === 'claude_ipc') ? '<span class="badge badge-claude-ipc">CLAUDE IPC</span>' : ''}
             ${savedHtml}
             <span class="badge ${tokBadge}">${m.est_tokens} tok</span>
             ${m.delivery_ms > 0 ? `<span style="font-family:var(--mono);font-size:10px;color:var(--fg-muted)">${m.delivery_ms}ms</span>` : ''}
@@ -6115,7 +6361,16 @@ async function selectMessageItem(msgId, fromPeer, toPeer, kind, taskId, ptr, wir
     wire_text: wireText
   };
   if (STATE) renderMessages(STATE.messages || []);
-  if (ptr && ptr !== '-') {
+  if (msgObj && msgObj.full_body) {
+    openBottomDock();
+    setSessionTabsVisible(false, true, false);
+    document.getElementById('smTitle').textContent = `Claude IPC · @${fromPeer} → @${toPeer}`;
+    document.getElementById('smBadges').innerHTML = `<span class="badge badge-claude-ipc">CLAUDE IPC</span>`;
+    CURRENT_PTR_DATA = {header: `@${fromPeer} → @${toPeer} (${shortPath(ptr || '')})`, text: msgObj.full_body};
+    CURRENT_MODAL_TAB = 'pointer';
+    updateModalTabButtons();
+    renderSessionModalTab();
+  } else if (ptr && ptr !== '-') {
     await previewPointer(ptr, '', false, `Msg #${msgId} (@${fromPeer} → @${toPeer}) · ${shortPath(ptr)}`, undefined, true);
   } else {
     openBottomDock();
@@ -6191,6 +6446,17 @@ async function selectFlowEdge(edgeKey) {
 
   // Single communication with a file/artifact pointer: load pointer & keep Communications (1) tab alongside it
   const singleComm = (e.comms && e.comms[0]) || e;
+  const ipcMsgObj = singleComm.msg_id ? (((STATE && STATE.messages) || []).find(m => m.msg_id === singleComm.msg_id) || null) : null;
+  if (ipcMsgObj && ipcMsgObj.full_body) {
+    openBottomDock();
+    setSessionTabsVisible(false, true, true);
+    updateEdgeDockHeader(e);
+    CURRENT_PTR_DATA = {header: `Claude IPC · @${e.from} → @${e.to} (${shortPath(e.ptr || '')})`, text: ipcMsgObj.full_body};
+    CURRENT_MODAL_TAB = 'pointer';
+    updateModalTabButtons();
+    renderSessionModalTab();
+    return;
+  }
   CURRENT_ERROR_CTX = {
     msg_id: singleComm.msg_id || 0,
     from: singleComm.from || e.from,
@@ -6299,7 +6565,16 @@ async function selectSequenceEvent(idx, ptr, ws, fromPeer, toPeer, kind, taskId,
   if (STATE && VIEW_MODE === 'sequence') {
     renderSequenceDiagram(STATE);
   }
-  if (ptr && ptr !== '-') {
+  if (msgObj && msgObj.full_body) {
+    openBottomDock();
+    setSessionTabsVisible(false, true, false);
+    document.getElementById('smTitle').textContent = `Claude IPC · @${fromPeer} → @${toPeer}`;
+    document.getElementById('smBadges').innerHTML = `<span class="badge badge-claude-ipc">CLAUDE IPC</span>`;
+    CURRENT_PTR_DATA = {header: `@${fromPeer} → @${toPeer} (${shortPath(ptr || '')})`, text: msgObj.full_body};
+    CURRENT_MODAL_TAB = 'pointer';
+    updateModalTabButtons();
+    renderSessionModalTab();
+  } else if (ptr && ptr !== '-') {
     await previewPointer(ptr, ws, false, `${kind} ${taskId || ''} (@${fromPeer} → @${toPeer})`, undefined, true);
   } else {
     openBottomDock();
@@ -6778,8 +7053,9 @@ function renderSessionModalTab() {
     const rowsHtml = ordered.map(c => {
       const kindBadge = ['VERDICT', 'DONE', 'ANSWER', 'RESPONSE'].includes(c.kind) ? 'badge-green'
         : (c.kind === 'PROMPT' ? 'badge-user'
+        : (c.kind === 'CLAUDE_IPC' ? 'badge-claude-ipc'
         : (['ERROR', 'BLOCKED'].includes(c.kind) ? 'badge-red'
-        : (['NEED_DATA', 'NEEDS_USER', 'QUESTION'].includes(c.kind) ? 'badge-amber' : 'badge-blue')));
+        : (['NEED_DATA', 'NEEDS_USER', 'QUESTION'].includes(c.kind) ? 'badge-amber' : 'badge-blue'))));
       const tokCls = (c.est_tokens || 0) <= 40 ? 'badge-neutral-ok' : 'badge-amber';
       const savedHtml = c.saved_tokens > 0 ? `<span class="badge badge-count">-${c.saved_tokens}t</span>` : '';
       const chkHtml = (c.check_status && c.check_status !== 'na')
