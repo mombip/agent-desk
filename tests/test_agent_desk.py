@@ -1274,6 +1274,819 @@ console.log(JSON.stringify({
             self.assertTrue(out["barHiddenOnUserInspector"])
             self.assertTrue(out["userInspectorHasPromptBtn"])
 
+    def test_17_mid_turn_hooks_live_window_autoconnect_status_and_interrupt(self) -> None:
+        from agent_desk.server import local_http_json
+
+        info = ensure_service(self.home, preferred_port=18885)
+        url = info["url"]
+
+        # 1. Limit 2 eliminated: Open Antigravity Desktop chat auto-connects on hook-check without manual `desk adopt`
+        live_agy_payload = json.dumps(
+            {
+                "conversationId": "f47ac10b-live-window",
+                "hookEventName": "PreInvocation",
+                "invocationNum": 0,
+                "workspacePaths": [str(self.home)],
+                "transcriptPath": str(self.home / ".gemini/antigravity/brain/f47ac10b-live-window/.system_generated/logs/transcript.jsonl"),
+                "modelName": "gemini-4-neon",
+            }
+        )
+        hk0 = subprocess.run(
+            [sys.executable, str(DESK_PY), "--home", str(self.home), "hook-check"],
+            input=live_agy_payload,
+            capture_output=True,
+            text=True,
+            env=self.env,
+            check=True,
+        )
+        self.assertEqual(hk0.stdout.strip(), "{}")
+
+        win_res = subprocess.run(
+            [sys.executable, str(DESK_PY), "--home", str(self.home), "--json", "windows"],
+            capture_output=True,
+            text=True,
+            env=self.env,
+            check=True,
+        )
+        wins = json.loads(win_res.stdout)
+        agy_win = next(w for w in wins if w["peer_id"] == "agy-f47ac10b")
+        self.assertTrue(agy_win["connected"])
+        self.assertEqual(agy_win["window_kind"], "live_window")
+        self.assertEqual(agy_win["status"], "running")
+
+        # Direct delegation to `@agy-f47ac10b` routes to live window inbox without spawning headless process
+        del_live = subprocess.run(
+            [
+                sys.executable,
+                str(DESK_PY),
+                "--home",
+                str(self.home),
+                "--json",
+                "delegate",
+                "--as",
+                "cl-lead",
+                "--to",
+                "@agy-f47ac10b",
+                "--kind",
+                "critique",
+                "--title",
+                "Check WAL lock ordering",
+            ],
+            capture_output=True,
+            text=True,
+            env=self.env,
+            check=True,
+        )
+        del_obj = json.loads(del_live.stdout)
+        self.assertEqual(del_obj["mode"], "peer_inbox")
+        live_tid = del_obj["task"]["task_id"]
+
+        # 2. Limit 1 eliminated: Mid-turn PreInvocation (invocationNum=3) delivers DISPATCH + STATUS_REQ while working!
+        ask_res = subprocess.run(
+            [
+                sys.executable,
+                str(DESK_PY),
+                "--home",
+                str(self.home),
+                "--json",
+                "ask-status",
+                "--as",
+                "cl-lead",
+                "--to",
+                "@agy-f47ac10b",
+                "--task",
+                live_tid,
+                "--msg",
+                "How far along on WAL check?",
+            ],
+            capture_output=True,
+            text=True,
+            env=self.env,
+            check=True,
+        )
+        ask_obj = json.loads(ask_res.stdout)
+        self.assertTrue(ask_obj["ok"])
+        self.assertEqual(ask_obj["snapshot"]["window_kind"], "live_window")
+
+        mid_turn_agy = json.dumps(
+            {
+                "conversationId": "f47ac10b-live-window",
+                "hookEventName": "PreInvocation",
+                "invocationNum": 3,
+                "workspacePaths": [str(self.home)],
+            }
+        )
+        hk_mid = subprocess.run(
+            [sys.executable, str(DESK_PY), "--home", str(self.home), "hook-check"],
+            input=mid_turn_agy,
+            capture_output=True,
+            text=True,
+            env=self.env,
+            check=True,
+        )
+        hk_mid_out = json.loads(hk_mid.stdout)
+        self.assertIn("injectSteps", hk_mid_out)
+        mid_txt = json.dumps(hk_mid_out)
+        self.assertIn("AGENT-DESK MID-TURN STATUS QUESTION", mid_txt)
+        self.assertIn("How far along on WAL check?", mid_txt)
+        self.assertIn("status-reply", mid_txt)
+
+        # Agent sends mid-turn `desk status-reply`
+        sr_res = subprocess.run(
+            [
+                sys.executable,
+                str(DESK_PY),
+                "--home",
+                str(self.home),
+                "status-reply",
+                "--as",
+                "agy-f47ac10b",
+                "--to",
+                "@cl-lead",
+                "--task",
+                live_tid,
+                "--msg",
+                "75% done; verified store.py#L740, 0 blockers",
+            ],
+            capture_output=True,
+            text=True,
+            env=self.env,
+            check=True,
+        )
+        self.assertIn("STATUS_REPLIED", sr_res.stdout)
+
+        # Claude Code mid-turn `PostToolUse` hook receives the STATUS_REPLY immediately!
+        claude_post_tool = json.dumps(
+            {
+                "session_id": "c1a0de99-live-term",
+                "hook_event_name": "PostToolUse",
+                "cwd": str(self.home),
+            }
+        )
+        local_http_json(
+            url,
+            "POST",
+            "/api/peers/register",
+            payload={"peer_id": "cl-lead", "vendor": "claude", "session_id": "c1a0de99-live-term", "transport": "cli"},
+        )
+        hk_cl = subprocess.run(
+            [sys.executable, str(DESK_PY), "--home", str(self.home), "hook-check"],
+            input=claude_post_tool,
+            capture_output=True,
+            text=True,
+            env=self.env,
+            check=True,
+        )
+        cl_out = json.loads(hk_cl.stdout)
+        self.assertEqual(cl_out["hookSpecificOutput"]["hookEventName"], "PostToolUse")
+        self.assertIn("75% done; verified store.py#L740", cl_out["hookSpecificOutput"]["additionalContext"])
+
+        # 3. Mid-turn STEER interrupt cancels pending outdated PreToolUse call immediately
+        subprocess.run(
+            [
+                sys.executable,
+                str(DESK_PY),
+                "--home",
+                str(self.home),
+                "interrupt",
+                "--as",
+                "cl-lead",
+                "--to",
+                "@agy-f47ac10b",
+                "--mode",
+                "steer",
+                "--task",
+                live_tid,
+                "--msg",
+                "Skip read benchmark; check write fence overflow instead",
+            ],
+            capture_output=True,
+            text=True,
+            env=self.env,
+            check=True,
+        )
+        pre_tool_payload = json.dumps(
+            {
+                "conversationId": "f47ac10b-live-window",
+                "hookEventName": "PreToolUse",
+                "cwd": str(self.home),
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "python bench_reads.py"}},
+            }
+        )
+        gd_steer = subprocess.run(
+            [sys.executable, str(DESK_PY), "--home", str(self.home), "hook-guard"],
+            input=pre_tool_payload,
+            capture_output=True,
+            text=True,
+            env=self.env,
+            check=True,
+        )
+        gd_steer_obj = json.loads(gd_steer.stdout)
+        self.assertEqual(gd_steer_obj["decision"], "deny")
+        self.assertIn("URGENT STEER INTERRUPT", gd_steer_obj["reason"])
+        self.assertIn("check write fence overflow instead", gd_steer_obj["reason"])
+
+        # Next tool call after consuming steer is allowed normally
+        gd_after = subprocess.run(
+            [sys.executable, str(DESK_PY), "--home", str(self.home), "hook-guard"],
+            input=pre_tool_payload,
+            capture_output=True,
+            text=True,
+            env=self.env,
+            check=True,
+        )
+        self.assertEqual(json.loads(gd_after.stdout)["decision"], "allow")
+
+        # 4. Mid-turn ABORT interrupt denies in-flight parallel PreToolUse AND terminates turn in PreInvocation!
+        subprocess.run(
+            [
+                sys.executable,
+                str(DESK_PY),
+                "--home",
+                str(self.home),
+                "interrupt",
+                "--as",
+                "cl-lead",
+                "--to",
+                "@agy-f47ac10b",
+                "--mode",
+                "abort",
+                "--task",
+                live_tid,
+                "--msg",
+                "Stop immediately; PR closed",
+            ],
+            capture_output=True,
+            text=True,
+            env=self.env,
+            check=True,
+        )
+        gd_abort = subprocess.run(
+            [sys.executable, str(DESK_PY), "--home", str(self.home), "hook-guard"],
+            input=pre_tool_payload,
+            capture_output=True,
+            text=True,
+            env=self.env,
+            check=True,
+        )
+        self.assertEqual(json.loads(gd_abort.stdout)["decision"], "deny")
+
+        hk_term = subprocess.run(
+            [sys.executable, str(DESK_PY), "--home", str(self.home), "hook-check"],
+            input=mid_turn_agy,
+            capture_output=True,
+            text=True,
+            env=self.env,
+            check=True,
+        )
+        term_obj = json.loads(hk_term.stdout)
+        self.assertEqual(term_obj.get("terminationBehavior"), "terminate")
+        self.assertIn("Stop immediately; PR closed", json.dumps(term_obj))
+
+        # 5. Headless running worker process tree is killed cleanly by `desk interrupt --mode abort`
+        del_bg = subprocess.run(
+            [
+                sys.executable,
+                str(DESK_PY),
+                "--home",
+                str(self.home),
+                "--json",
+                "delegate",
+                "--as",
+                "cl-lead",
+                "--to",
+                "custom",
+                "--kind",
+                "research",
+                "--title",
+                "Long background scan",
+                "--custom-cmd",
+                "@python import time; time.sleep(30)",
+            ],
+            capture_output=True,
+            text=True,
+            env=self.env,
+            check=True,
+        )
+        bg_obj = json.loads(del_bg.stdout)
+        bg_peer = bg_obj["worker"]["peer_id"]
+        bg_tid = bg_obj["task"]["task_id"]
+        time.sleep(0.45)
+
+        kill_res = subprocess.run(
+            [
+                sys.executable,
+                str(DESK_PY),
+                "--home",
+                str(self.home),
+                "--json",
+                "interrupt",
+                "--as",
+                "cl-lead",
+                "--to",
+                f"@{bg_peer}",
+                "--mode",
+                "abort",
+                "--task",
+                bg_tid,
+                "--msg",
+                "Abort long scan",
+            ],
+            capture_output=True,
+            text=True,
+            env=self.env,
+            check=True,
+        )
+        kill_obj = json.loads(kill_res.stdout)
+        self.assertEqual(kill_obj["delivery"], "killed_worker")
+        self.assertEqual(len(kill_obj["stopped_workers"]), 1)
+        self.assertEqual(kill_obj["stopped_workers"][0]["status"], "interrupted")
+
+        st_after = local_http_json(url, "GET", "/api/state?msg_limit=10")
+        bg_task = next(t for t in st_after["tasks"] if t["task_id"] == bg_tid)
+        self.assertEqual(bg_task["status"], "blocked")
+        self.assertIn("INTERRUPTED: Abort long scan", bg_task["verdict"])
+
+    def test_18_ui_status_and_interrupt_controls_and_graphs(self) -> None:
+        html = render_dashboard_html({"port": 8795, "pid": 1234}, "ui-test-secret")
+        self.assertIn('id="smAskStatusBtn"', html)
+        self.assertIn('id="smSteerBtn"', html)
+        self.assertIn('id="smAbortBtn"', html)
+        self.assertIn("askAgentStatusFromTranscript", html)
+        self.assertIn("interruptAgentFromTranscript", html)
+        self.assertIn("badge-live-win", html)
+
+        import shutil
+        node_bin = shutil.which("node")
+        if node_bin:
+            script_body = html.split("<script>", 1)[1].rsplit("</script>", 1)[0]
+            harness = (
+                "const els = {};\n"
+                "const calls = [];\n"
+                "function mkClassList() {\n"
+                "  const s = new Set();\n"
+                "  return { add:(c)=>s.add(c), remove:(c)=>s.delete(c), toggle:(c,f)=>{ if(f===undefined){s.has(c)?s.delete(c):s.add(c);} else {f?s.add(c):s.delete(c);} }, contains:(c)=>s.has(c) };\n"
+                "}\n"
+                "function mkEl(id) { return {id, addEventListener:()=>{}, style:{}, classList:mkClassList(), setAttribute:()=>{}, getAttribute:()=>'', querySelectorAll:()=>[], focus:()=>{}, innerHTML:'', textContent:'', value: id==='smPromptMode'?'auto':(id==='smPromptPerm'?'default':''), clientWidth:840, scrollHeight:32}; }\n"
+                "global.window = {addEventListener:()=>{}, innerHeight:900};\n"
+                "global.document = {addEventListener:()=>{}, querySelectorAll:()=>[], getElementById:(id)=>(els[id]||(els[id]=mkEl(id))), documentElement:{style:{setProperty:()=>{},getPropertyValue:()=>''}}, body:{style:{}}};\n"
+                "global.fetch = (u, opts) => {\n"
+                "  calls.push({u, opts});\n"
+                "  if (String(u).startsWith('/api/session/inspect')) {\n"
+                "    return Promise.resolve({json:()=>Promise.resolve({ok:true, detail:{peer_id:'agy-live', vendor:'antigravity', recommended_delivery:'inbox', is_running:true, final_response:'Working...', recent_turns:[]}})});\n"
+                "  }\n"
+                "  if (u === '/api/session/ask-status') {\n"
+                "    return Promise.resolve({json:()=>Promise.resolve({ok:true, peer_id:'agy-live', message:{msg_id:77}, snapshot:{window_kind:'live_window', status:'running', current_action:'edit_file (live)', total_tokens:12400, cache_hit_pct:88.5}})});\n"
+                "  }\n"
+                "  if (u === '/api/session/interrupt') {\n"
+                "    const b = JSON.parse(opts.body);\n"
+                "    return Promise.resolve({json:()=>Promise.resolve({ok:true, peer_id:'agy-live', mode:b.mode, delivery:'mid_turn_hook', stopped_workers:[], message:{msg_id:78}})});\n"
+                "  }\n"
+                "  return Promise.resolve({json:()=>Promise.resolve({ok:false})});\n"
+                "};\n"
+                "global.setInterval = () => 0;\n"
+                + script_body
+                + """
+(async () => {
+  const now = Date.now() / 1000;
+  STATE = {
+    initiator_aliases: {},
+    peers: [
+      {peer_id:'agy-live', vendor:'antigravity', role:'lead', transport:'live-hook', session_id:'81a7e3a9', cwd:'/ws/a', status:'running', last_seen_at: now - 5},
+      {peer_id:'cl-worker', vendor:'claude', role:'hole_hunt', transport:'headless', session_id:'c111', cwd:'/ws/a', status:'running', last_seen_at: now - 4}
+    ],
+    tasks: [
+      {task_id:'T-020', kind:'hole_hunt', title:'Audit fences', creator_peer:'agy-live', assignee_peer:'cl-worker', status:'running', created_at: now - 40, updated_at: now - 10}
+    ],
+    workers: [],
+    gates: [],
+    leases: [],
+    agent_activities: {
+      'agy-live': {peer_id:'agy-live', window_kind:'live_window', current_action:'edit_file (live)', total_tokens:12400, cache_hit_pct:88.5, steps:[]},
+      'cl-worker': {peer_id:'cl-worker', window_kind:'headless_worker', current_action:'rg: fence', total_tokens:4200, cache_hit_pct:70.0, steps:[]}
+    },
+    messages: [
+      {msg_id:3, task_id:'T-020', from_peer:'agy-live', to_peer:'cl-worker', kind:'INTERRUPT', check_badge:'interrupt:steer', summary:'Focus on Windows locking', wire_text:'KIND:INTERRUPT | MSG:Focus on Windows locking', est_tokens:11, created_at: now - 8},
+      {msg_id:2, task_id:'T-020', from_peer:'cl-worker', to_peer:'agy-live', kind:'STATUS_REPLY', summary:'50% done scanning store.py', wire_text:'KIND:STATUS_REPLY | MSG:50% done scanning store.py', est_tokens:10, created_at: now - 15},
+      {msg_id:1, task_id:'T-020', from_peer:'agy-live', to_peer:'cl-worker', kind:'STATUS_REQ', summary:'Progress?', wire_text:'KIND:STATUS_REQ | MSG:Progress?', est_tokens:8, created_at: now - 20}
+    ]
+  };
+
+  renderSessions(STATE);
+  const sessionsHtml = document.getElementById('sessionsList').innerHTML;
+
+  FLOW_AGGREGATE_EDGES = false;
+  VIEW_MODE = 'flowchart';
+  renderFlowchartAndSequence(STATE);
+  const flowSvg = document.getElementById('flowSvgContainer').innerHTML;
+
+  VIEW_MODE = 'sequence';
+  renderSequenceDiagram(STATE);
+  const seqSvg = document.getElementById('seqDiagramSvgContainer').innerHTML;
+
+  await openSessionModal('81a7e3a9', 'antigravity', 0, '', '@agy-live', 'agy-live', '/ws/a');
+  await askAgentStatusFromTranscript();
+  const bodyAfterAsk = document.getElementById('smBody').innerHTML;
+
+  document.getElementById('smPromptInput').value = 'Switch to CreateToolhelp32Snapshot';
+  await interruptAgentFromTranscript('steer');
+  await interruptAgentFromTranscript('abort');
+
+  const askCall = calls.find(c => c.u === '/api/session/ask-status');
+  const intCalls = calls.filter(c => c.u === '/api/session/interrupt').map(c => JSON.parse(c.opts.body));
+
+  console.log(JSON.stringify({
+    hasLiveBadge: sessionsHtml.includes('badge-live-win') && sessionsHtml.includes('>LIVE<'),
+    flowHasStatusCyan: flowSvg.includes('#5bc0de'),
+    flowHasInterruptRed: flowSvg.includes('#f07178'),
+    seqHasStatusAndInt: seqSvg.includes('STATUS_REQ') && seqSvg.includes('STATUS_REPLY') && seqSvg.includes('INTERRUPT'),
+    snapBannerRendered: bodyAfterAsk.includes('LIVE STATUS @agy-live') && bodyAfterAsk.includes('edit_file (live)'),
+    askedOk: Boolean(askCall),
+    intModes: intCalls.map(x => x.mode),
+    steerReason: intCalls[0] ? intCalls[0].reason : ''
+  }));
+})();
+"""
+            )
+            js_file = self.home / "status_interrupt_ui_harness.js"
+            js_file.write_text(harness, encoding="utf-8")
+            run = subprocess.run([node_bin, str(js_file)], capture_output=True, text=True, check=True)
+            out = json.loads(run.stdout.strip().splitlines()[-1])
+
+            self.assertTrue(out["hasLiveBadge"])
+            self.assertTrue(out["flowHasStatusCyan"])
+            self.assertTrue(out["flowHasInterruptRed"])
+            self.assertTrue(out["seqHasStatusAndInt"])
+            self.assertTrue(out["snapBannerRendered"])
+            self.assertTrue(out["askedOk"])
+            self.assertEqual(out["intModes"], ["steer", "abort"])
+            self.assertEqual(out["steerReason"], "Switch to CreateToolhelp32Snapshot")
+
+    def test_19_add_context_to_previous_message_mid_turn_wake_idle_and_ui(self) -> None:
+        from agent_desk.server import local_http_json
+
+        info = ensure_service(self.home, preferred_port=18895)
+        url = info["url"]
+
+        # 1. Auto-connect a live Antigravity window & send initial delegated task/message
+        init_hk = json.dumps(
+            {
+                "conversationId": "c77a1122-live-ctx",
+                "hookEventName": "PreInvocation",
+                "invocationNum": 0,
+                "workspacePaths": [str(self.home)],
+            }
+        )
+        subprocess.run(
+            [sys.executable, str(DESK_PY), "--home", str(self.home), "hook-check"],
+            input=init_hk,
+            capture_output=True,
+            text=True,
+            env=self.env,
+            check=True,
+        )
+        del_res = subprocess.run(
+            [
+                sys.executable,
+                str(DESK_PY),
+                "--home",
+                str(self.home),
+                "--json",
+                "delegate",
+                "--as",
+                "cl-lead",
+                "--to",
+                "@agy-c77a1122",
+                "--kind",
+                "code_review",
+                "--title",
+                "Audit parser edge cases",
+                "--ptr",
+                "parser.py#L1-60",
+            ],
+            capture_output=True,
+            text=True,
+            env=self.env,
+            check=True,
+        )
+        tid = json.loads(del_res.stdout)["task"]["task_id"]
+
+        # Consume initial DISPATCH on invocationNum=0
+        subprocess.run(
+            [sys.executable, str(DESK_PY), "--home", str(self.home), "hook-check"],
+            input=init_hk,
+            capture_output=True,
+            text=True,
+            env=self.env,
+            check=True,
+        )
+
+        # 2. Initiator appends additional context + extra pointer to the previous message (`desk add-context`)
+        ctx_res = subprocess.run(
+            [
+                sys.executable,
+                str(DESK_PY),
+                "--home",
+                str(self.home),
+                "--json",
+                "add-context",
+                "--as",
+                "cl-lead",
+                "--to",
+                "@agy-c77a1122",
+                "--ptr",
+                "win_paths.py#L10-45",
+                "--msg",
+                "Also preserve Windows UNC backslash prefixes",
+            ],
+            capture_output=True,
+            text=True,
+            env=self.env,
+            check=True,
+        )
+        ctx_obj = json.loads(ctx_res.stdout)
+        self.assertTrue(ctx_obj["ok"])
+        self.assertEqual(ctx_obj["task_id"], tid)
+        self.assertGreater(ctx_obj["prev_msg_id"], 0)
+        self.assertEqual(ctx_obj["delivery"], "mid_turn_hook")
+        self.assertIn("win_paths.py#L10-45", json.loads(ctx_obj["task"]["input_ptrs_json"]))
+        t_meta = json.loads(ctx_obj["task"]["meta_json"])
+        self.assertEqual(t_meta["added_context"][0]["text"], "Also preserve Windows UNC backslash prefixes")
+
+        # 3. Crucial distinction vs Steer Interrupt: PreToolUse (`hook-guard`) is NOT canceled by `KIND:CONTEXT`!
+        pre_tool = json.dumps(
+            {
+                "conversationId": "c77a1122-live-ctx",
+                "hookEventName": "PreToolUse",
+                "cwd": str(self.home),
+                "toolCall": {"name": "read_file", "args": {"Path": "parser.py"}},
+            }
+        )
+        gd = subprocess.run(
+            [sys.executable, str(DESK_PY), "--home", str(self.home), "hook-guard"],
+            input=pre_tool,
+            capture_output=True,
+            text=True,
+            env=self.env,
+            check=True,
+        )
+        self.assertEqual(json.loads(gd.stdout)["decision"], "allow")
+
+        # 4. Next mid-turn PreInvocation (`invocationNum=2`) delivers `[AGENT-DESK ADDITIONAL CONTEXT ...]`
+        mid_hk = json.dumps(
+            {
+                "conversationId": "c77a1122-live-ctx",
+                "hookEventName": "PreInvocation",
+                "invocationNum": 2,
+                "workspacePaths": [str(self.home)],
+            }
+        )
+        hk_ctx = subprocess.run(
+            [sys.executable, str(DESK_PY), "--home", str(self.home), "hook-check"],
+            input=mid_hk,
+            capture_output=True,
+            text=True,
+            env=self.env,
+            check=True,
+        )
+        hk_ctx_str = hk_ctx.stdout
+        self.assertIn("AGENT-DESK ADDITIONAL CONTEXT for @agy-c77a1122", hk_ctx_str)
+        self.assertIn("Also preserve Windows UNC backslash prefixes", hk_ctx_str)
+        self.assertIn("win_paths.py#L10-45", hk_ctx_str)
+
+        # 5. `--wake-if-idle` on an already-finished custom worker runs a follow-up turn incorporating added context
+        w_init = subprocess.run(
+            [
+                sys.executable,
+                str(DESK_PY),
+                "--home",
+                str(self.home),
+                "--json",
+                "delegate",
+                "--as",
+                "cl-lead",
+                "--to",
+                "custom",
+                "--kind",
+                "research",
+                "--title",
+                "Initial pass",
+                "--custom-cmd",
+                "@python print('VERDICT: Initial pass complete')",
+                "--wait",
+            ],
+            capture_output=True,
+            text=True,
+            env=self.env,
+            check=True,
+        )
+        w_tid = json.loads(w_init.stdout)["task_id"]
+        st_mid = local_http_json(url, "GET", "/api/state?msg_limit=10")
+        w_peer = next(t["assignee_peer"] for t in st_mid["tasks"] if t["task_id"] == w_tid)
+
+        wake_res = subprocess.run(
+            [
+                sys.executable,
+                str(DESK_PY),
+                "--home",
+                str(self.home),
+                "add-context",
+                "--as",
+                "cl-lead",
+                "--to",
+                f"@{w_peer}",
+                "--msg",
+                "Include newly discovered fallback flag",
+                "--wake-if-idle",
+                "--wait",
+            ],
+            capture_output=True,
+            text=True,
+            env=self.env,
+            check=True,
+        )
+        self.assertIn(w_tid, wake_res.stdout)
+        self.assertIn("Initial pass complete", wake_res.stdout)
+
+        # 6. UI `+ Context` button & `#b48ead` CONTEXT graph edge verification
+        html = render_dashboard_html({"port": 8795, "pid": 1234}, "ctx-ui-secret")
+        self.assertIn('id="smAddContextBtn"', html)
+        self.assertIn("addContextFromTranscript", html)
+        self.assertIn("badge-context", html)
+
+        import shutil
+        node_bin = shutil.which("node")
+        if node_bin:
+            script_body = html.split("<script>", 1)[1].rsplit("</script>", 1)[0]
+            harness = (
+                "const els = {};\n"
+                "const calls = [];\n"
+                "function mkClassList() {\n"
+                "  const s = new Set();\n"
+                "  return { add:(c)=>s.add(c), remove:(c)=>s.delete(c), toggle:(c,f)=>{ if(f===undefined){s.has(c)?s.delete(c):s.add(c);} else {f?s.add(c):s.delete(c);} }, contains:(c)=>s.has(c) };\n"
+                "}\n"
+                "function mkEl(id) { return {id, addEventListener:()=>{}, style:{}, classList:mkClassList(), setAttribute:()=>{}, getAttribute:()=>'', querySelectorAll:()=>[], focus:()=>{}, innerHTML:'', textContent:'', value: id==='smPromptMode'?'auto':(id==='smPromptPerm'?'default':''), clientWidth:840, scrollHeight:32}; }\n"
+                "global.window = {addEventListener:()=>{}, innerHeight:900};\n"
+                "global.document = {addEventListener:()=>{}, querySelectorAll:()=>[], getElementById:(id)=>(els[id]||(els[id]=mkEl(id))), documentElement:{style:{setProperty:()=>{},getPropertyValue:()=>''}}, body:{style:{}}};\n"
+                "global.fetch = (u, opts) => {\n"
+                "  calls.push({u, opts});\n"
+                "  if (String(u).startsWith('/api/session/inspect')) {\n"
+                "    return Promise.resolve({json:()=>Promise.resolve({ok:true, detail:{peer_id:'agy-live', vendor:'antigravity', recommended_delivery:'inbox', is_running:true, final_response:'Working...', recent_turns:[{role:'user', text:'Also check UTF-8 BOM', kind:'CONTEXT', via_desk:true}]}})});\n"
+                "  }\n"
+                "  if (u === '/api/session/add-context') {\n"
+                "    return Promise.resolve({json:()=>Promise.resolve({ok:true, peer_id:'agy-live', task_id:'T-020', prev_msg_id:12, delivery:'mid_turn_hook', message:{msg_id:81}})});\n"
+                "  }\n"
+                "  return Promise.resolve({json:()=>Promise.resolve({ok:false})});\n"
+                "};\n"
+                "global.setInterval = () => 0;\n"
+                + script_body
+                + """
+(async () => {
+  const now = Date.now() / 1000;
+  STATE = {
+    initiator_aliases: {},
+    peers: [
+      {peer_id:'agy-live', vendor:'antigravity', role:'lead', transport:'live-hook', session_id:'81a7e3a9', cwd:'/ws/a', status:'running', last_seen_at: now - 5},
+      {peer_id:'cl-worker', vendor:'claude', role:'hole_hunt', transport:'headless', session_id:'c111', cwd:'/ws/a', status:'running', last_seen_at: now - 4}
+    ],
+    tasks: [
+      {task_id:'T-020', kind:'hole_hunt', title:'Audit fences', creator_peer:'agy-live', assignee_peer:'cl-worker', status:'running', created_at: now - 40, updated_at: now - 10}
+    ],
+    workers: [],
+    gates: [],
+    leases: [],
+    agent_activities: {},
+    messages: [
+      {msg_id:2, task_id:'T-020', from_peer:'agy-live', to_peer:'cl-worker', kind:'CONTEXT', check_badge:'ctx:+msg#1', summary:'Also check UTF-8 BOM', wire_text:'KIND:CONTEXT | MSG:Also check UTF-8 BOM', est_tokens:10, created_at: now - 8},
+      {msg_id:1, task_id:'T-020', from_peer:'agy-live', to_peer:'cl-worker', kind:'DISPATCH', summary:'Audit fences', wire_text:'KIND:DISPATCH | MSG:Audit fences', est_tokens:8, created_at: now - 20}
+    ]
+  };
+
+  FLOW_AGGREGATE_EDGES = false;
+  VIEW_MODE = 'flowchart';
+  renderFlowchartAndSequence(STATE);
+  const flowSvg = document.getElementById('flowSvgContainer').innerHTML;
+
+  VIEW_MODE = 'sequence';
+  renderSequenceDiagram(STATE);
+  const seqSvg = document.getElementById('seqDiagramSvgContainer').innerHTML;
+
+  await openSessionModal('81a7e3a9', 'antigravity', 0, '', '@agy-live', 'agy-live', '/ws/a');
+  const bodyHtml = document.getElementById('smBody').innerHTML;
+  document.getElementById('smPromptInput').value = 'Also check Windows junctions';
+  document.getElementById('smPromptPtr').value = 'links.py#L40-70';
+  await addContextFromTranscript();
+  const ctxCall = calls.find(c => c.u === '/api/session/add-context');
+
+  console.log(JSON.stringify({
+    flowHasContextPurple: flowSvg.includes('#b48ead'),
+    seqHasContext: seqSvg.includes('CONTEXT'),
+    transcriptHasContextBadge: bodyHtml.includes('+ CONTEXT'),
+    postedCtx: ctxCall ? JSON.parse(ctxCall.opts.body) : null,
+    inputCleared: document.getElementById('smPromptInput').value === '' && document.getElementById('smPromptPtr').value === ''
+  }));
+})();
+"""
+            )
+            js_file = self.home / "add_context_ui_harness.js"
+            js_file.write_text(harness, encoding="utf-8")
+            run = subprocess.run([node_bin, str(js_file)], capture_output=True, text=True, check=True)
+            out = json.loads(run.stdout.strip().splitlines()[-1])
+
+            self.assertTrue(out["flowHasContextPurple"])
+            self.assertTrue(out["seqHasContext"])
+            self.assertTrue(out["transcriptHasContextBadge"])
+            self.assertEqual(out["postedCtx"]["context"], "Also check Windows junctions")
+            self.assertEqual(out["postedCtx"]["ptr"], "links.py#L40-70")
+            self.assertTrue(out["inputCleared"])
+
+    def test_20_modern_composer_card_ghost_tab_ring_and_toolbar(self) -> None:
+        html = render_dashboard_html({"port": 8795, "pid": 1234}, "composer-secret")
+        self.assertIn("composer-shell", html)
+        self.assertIn('id="smGhostOverlay"', html)
+        self.assertIn('id="smGhostTabBtn"', html)
+        self.assertIn('id="smCtxRingArc"', html)
+        self.assertIn('id="smComposerModelName"', html)
+        self.assertIn('id="smElapsedLbl"', html)
+
+        import shutil
+        node_bin = shutil.which("node")
+        if node_bin:
+            script_body = html.split("<script>", 1)[1].rsplit("</script>", 1)[0]
+            harness = (
+                "const els = {};\n"
+                "function mkClassList() {\n"
+                "  const s = new Set();\n"
+                "  return { add:(c)=>s.add(c), remove:(c)=>s.delete(c), toggle:(c,f)=>{ if(f===undefined){s.has(c)?s.delete(c):s.add(c);} else {f?s.add(c):s.delete(c);} }, contains:(c)=>s.has(c) };\n"
+                "}\n"
+                "function mkEl(id) {\n"
+                "  const attrs = {};\n"
+                "  return {id, addEventListener:()=>{}, style:{}, classList:mkClassList(), setAttribute:(k,v)=>{attrs[k]=v;}, getAttribute:(k)=>(attrs[k]||''), querySelectorAll:()=>[], focus:()=>{}, setSelectionRange:()=>{}, innerHTML:'', textContent:'', value: id==='smPromptMode'?'auto':(id==='smPromptPerm'?'default':''), clientWidth:840, scrollHeight:24};\n"
+                "}\n"
+                "global.window = {addEventListener:()=>{}, innerHeight:900};\n"
+                "global.document = {addEventListener:()=>{}, querySelectorAll:()=>[], getElementById:(id)=>(els[id]||(els[id]=mkEl(id))), documentElement:{style:{setProperty:()=>{},getPropertyValue:()=>''}}, body:{style:{}}};\n"
+                "global.fetch = (u) => {\n"
+                "  if (String(u).startsWith('/api/session/inspect')) {\n"
+                "    return Promise.resolve({json:()=>Promise.resolve({ok:true, detail:{peer_id:'cl-mighty', vendor:'claude', main_model:'claude-opus-5-5-xhigh', total_tokens:84500, cache_hit_pct:92.5, quiet_for_s:3060, recommended_delivery:'cli', is_running:false, final_response:'Would you like me to commit and push?', recent_turns:[]}})});\n"
+                "  }\n"
+                "  return Promise.resolve({json:()=>Promise.resolve({ok:false})});\n"
+                "};\n"
+                "global.setInterval = () => 0;\n"
+                + script_body
+                + """
+(async () => {
+  const now = Date.now() / 1000;
+  STATE = {
+    initiator_aliases: {},
+    peers: [{peer_id:'cl-mighty', vendor:'claude', role:'lead', transport:'live-hook', session_id:'49ccf12d', cwd:'/ws/app', status:'active', last_seen_at: now - 3060}],
+    tasks: [], workers: [], gates: [], leases: [], agent_activities: {}, messages: []
+  };
+
+  await openSessionModal('49ccf12d', 'claude', 240, '', '@cl-mighty', 'cl-mighty', '/ws/app');
+  const modelName = document.getElementById('smComposerModelName').textContent;
+  const modelEffort = document.getElementById('smComposerModelEffort').textContent;
+  const elapsedLbl = document.getElementById('smElapsedLbl').textContent;
+  const ringDash = document.getElementById('smCtxRingArc').getAttribute('stroke-dasharray');
+  const ghostVisibleBefore = !document.getElementById('smGhostOverlay').classList.contains('hidden-ghost');
+  const ghostText = document.getElementById('smGhostText').textContent;
+  const sendActiveBefore = document.getElementById('smPromptSendBtn').classList.contains('has-text');
+
+  // Pressing Tab when input is empty accepts ghost suggestion, hides ghost overlay, and activates Send button!
+  let prevented = false;
+  onTranscriptPromptKeydown({key:'Tab', shiftKey:false, ctrlKey:false, altKey:false, metaKey:false, preventDefault:()=>{prevented=true;}});
+  const valAfterTab = document.getElementById('smPromptInput').value;
+  const ghostHiddenAfter = document.getElementById('smGhostOverlay').classList.contains('hidden-ghost');
+  const sendActiveAfter = document.getElementById('smPromptSendBtn').classList.contains('has-text');
+
+  // Toggle + PTR tray
+  toggleComposerPtrTray();
+  const ptrTrayOpen = document.getElementById('smPtrTray').classList.contains('open');
+
+  console.log(JSON.stringify({
+    modelName, modelEffort, elapsedLbl, ringDash,
+    ghostVisibleBefore, ghostText, sendActiveBefore,
+    prevented, valAfterTab, ghostHiddenAfter, sendActiveAfter, ptrTrayOpen
+  }));
+})();
+"""
+            )
+            js_file = self.home / "modern_composer_harness.js"
+            js_file.write_text(harness, encoding="utf-8")
+            run = subprocess.run([node_bin, str(js_file)], capture_output=True, text=True, check=True)
+            out = json.loads(run.stdout.strip().splitlines()[-1])
+
+            self.assertEqual(out["modelName"], "Opus 5.5")
+            self.assertEqual(out["modelEffort"], "Extra high")
+            self.assertEqual(out["elapsedLbl"], "51m")
+            self.assertTrue(bool(out["ringDash"]))
+            self.assertTrue(out["ghostVisibleBefore"])
+            self.assertFalse(out["sendActiveBefore"])
+            self.assertTrue(out["prevented"])
+            self.assertEqual(out["valAfterTab"], out["ghostText"])
+            self.assertTrue(out["ghostHiddenAfter"])
+            self.assertTrue(out["sendActiveAfter"])
+            self.assertTrue(out["ptrTrayOpen"])
+
 
 if __name__ == "__main__":
     unittest.main()

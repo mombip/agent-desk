@@ -34,6 +34,56 @@ def _no_window_kw() -> Dict[str, Any]:
     return {}
 
 
+class _PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", ctypes.c_ulong),
+        ("cntUsage", ctypes.c_ulong),
+        ("th32ProcessID", ctypes.c_ulong),
+        ("th32DefaultHeapID", ctypes.c_void_p),
+        ("th32ModuleID", ctypes.c_ulong),
+        ("cntThreads", ctypes.c_ulong),
+        ("th32ParentProcessID", ctypes.c_ulong),
+        ("pcPriClassBase", ctypes.c_long),
+        ("dwFlags", ctypes.c_ulong),
+        ("szExeFile", ctypes.c_wchar * 260),
+    ]
+
+
+def _get_parent_pid_map_win32() -> Dict[int, Tuple[int, str]]:
+    """Fast (<0.5 ms) Win32 process snapshot mapping pid -> (ppid, exe_name)."""
+    if os.name != "nt":
+        return {}
+    out: Dict[int, Tuple[int, str]] = {}
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateToolhelp32Snapshot.argtypes = [ctypes.c_ulong, ctypes.c_ulong]
+        k32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+        k32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_PROCESSENTRY32W)]
+        k32.Process32FirstW.restype = ctypes.c_int
+        k32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_PROCESSENTRY32W)]
+        k32.Process32NextW.restype = ctypes.c_int
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.restype = ctypes.c_int
+
+        invalid = ctypes.c_void_p(-1).value
+        snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
+        if not snap or snap == invalid:
+            return out
+        try:
+            pe = _PROCESSENTRY32W()
+            pe.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+            if k32.Process32FirstW(snap, ctypes.byref(pe)):
+                while True:
+                    out[int(pe.th32ProcessID)] = (int(pe.th32ParentProcessID), str(pe.szExeFile or ""))
+                    if not k32.Process32NextW(snap, ctypes.byref(pe)):
+                        break
+        finally:
+            k32.CloseHandle(snap)
+    except Exception:
+        pass
+    return out
+
+
 def pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
@@ -566,6 +616,8 @@ def discover_local_sessions(max_recent: int = 16) -> List[Dict[str, Any]]:
             {
                 "session_id": sid,
                 "vendor": "claude",
+                "surface": "claude-cli",
+                "window_kind": "live_window",
                 "name": meta.get("name") or f"claude-{sid[:8]}",
                 "pid": pid,
                 "alive": alive,
@@ -617,6 +669,7 @@ def discover_local_sessions(max_recent: int = 16) -> List[Dict[str, Any]]:
                 "session_id": cid,
                 "vendor": "antigravity",
                 "surface": surface,
+                "window_kind": "headless_worker" if surface == "antigravity-cli" else "live_window",
                 "name": f"agy-{cid[:8]}",
                 "pid": 0,
                 "alive": is_hot,
@@ -939,10 +992,30 @@ def collect_agent_activities(
                     main_model = recent_agy[0]["main_model"]
 
         subagents = discover_claude_subagents(sid) if (sid and "claude" in vendor.lower()) else []
+        try:
+            peer_meta = json.loads(p.get("meta_json") or "{}") if isinstance(p.get("meta_json"), str) else (p.get("meta") or {})
+        except Exception:
+            peer_meta = {}
+        surface = str(peer_meta.get("surface") or "")
+        current_tool = str(peer_meta.get("current_tool") or "")
+        last_hook_event = str(peer_meta.get("last_event") or "")
+        if p.get("transport") == "headless" or peer_meta.get("window_kind") == "headless_worker" or surface == "antigravity-cli":
+            window_kind = "headless_worker"
+        elif p.get("transport") == "live-hook" or peer_meta.get("window_kind") == "live_window" or (sid and p.get("transport") in ("cli", "mcp")):
+            window_kind = "live_window"
+        else:
+            window_kind = "cli_peer"
+
+        if p.get("status") == "running" and current_tool and not w:
+            current_action = f"{current_tool} (live)" if not current_action else f"{current_tool} · {current_action[:70]}"
 
         out[pid_name] = {
             "peer_id": pid_name,
             "main_model": main_model,
+            "window_kind": window_kind,
+            "surface": surface,
+            "current_tool": current_tool,
+            "last_hook_event": last_hook_event,
             "subagents": subagents,
             "steps": steps[-8:],
             "current_action": current_action or ("waiting / idle" if p.get("status") == "idle" else p.get("status", "idle")),
@@ -1309,7 +1382,8 @@ def detect_connecting_session(
     is_headless_proc = False
 
     cur = os.getpid()
-    for _ in range(10):
+    win_pmap = _get_parent_pid_map_win32() if os.name == "nt" else {}
+    for _ in range(12):
         if cur <= 1:
             break
         sf = Path(os.path.expanduser(f"~/.claude/sessions/{cur}.json"))
@@ -1322,6 +1396,17 @@ def detect_connecting_session(
                 cl_pid = cur
             except Exception:
                 pass
+        if os.name == "nt":
+            ppid, exe_name = win_pmap.get(cur, (0, ""))
+            exe_low = exe_name.lower()
+            if not agy_pid and ("antigravity" in exe_low or "language_server" in exe_low):
+                agy_pid = cur
+            if not cl_pid and ("claude" in exe_low):
+                cl_pid = cur
+            if ppid <= 0 or ppid == cur:
+                break
+            cur = ppid
+            continue
         try:
             cmdline = (
                 Path(f"/proc/{cur}/cmdline")
@@ -1348,9 +1433,9 @@ def detect_connecting_session(
 
     vendor = explicit_vendor.strip()
     if not vendor:
-        if agy_cid or os.environ.get("ANTIGRAVITY_LS_ADDRESS") or os.environ.get("ANTIGRAVITY_AGENT"):
+        if agy_cid or agy_pid or os.environ.get("ANTIGRAVITY_LS_ADDRESS") or os.environ.get("ANTIGRAVITY_AGENT"):
             vendor = "antigravity"
-        elif cl_sid or cl_sock or os.environ.get("CLAUDECODE"):
+        elif cl_sid or cl_pid or cl_sock or os.environ.get("CLAUDECODE"):
             vendor = "claude"
         else:
             vendor = "cli"
@@ -1358,6 +1443,11 @@ def detect_connecting_session(
     session_id = agy_cid or cl_sid
     peer = sanitize_peer_handle(explicit_peer or env_peer)
     existing_peer_row: Optional[Dict[str, Any]] = None
+    probe_cwd = str(explicit_cwd or cl_cwd or os.getcwd())
+    try:
+        norm_probe_cwd = str(Path(probe_cwd).resolve()).lower()
+    except Exception:
+        norm_probe_cwd = probe_cwd.lower()
 
     try:
         if store is not None and store.db_path.exists():
@@ -1369,10 +1459,40 @@ def detect_connecting_session(
                         if not peer:
                             peer = p["peer_id"]
                         break
+            elif not peer and vendor in ("antigravity", "agy", "claude"):
+                # Match live hook-registered window in the same workspace so child shells don't mint phantom <vendor>-<pid> peers
+                now_ts = time.time()
+                want_v = "claude" if vendor == "claude" else "agy"
+                best_live: Optional[Dict[str, Any]] = None
+                for p in peers:
+                    if p.get("transport") == "headless" or not p.get("session_id"):
+                        continue
+                    pv = str(p.get("vendor") or "").lower()
+                    if want_v == "claude" and "claude" not in pv:
+                        continue
+                    if want_v == "agy" and ("agy" not in pv and "antigravity" not in pv):
+                        continue
+                    p_cwd = str(p.get("cwd") or "")
+                    try:
+                        norm_p_cwd = str(Path(p_cwd).resolve()).lower() if p_cwd else ""
+                    except Exception:
+                        norm_p_cwd = p_cwd.lower()
+                    cwd_match = bool(norm_p_cwd and (norm_p_cwd == norm_probe_cwd or norm_probe_cwd.startswith(norm_p_cwd)))
+                    is_fresh_running = p.get("status") == "running" and (now_ts - float(p.get("last_seen_at") or 0)) < 120
+                    if cwd_match and (p.get("transport") == "live-hook" or is_fresh_running or best_live is None):
+                        best_live = p
+                        if is_fresh_running:
+                            break
+                if best_live is not None:
+                    existing_peer_row = best_live
+                    peer = best_live["peer_id"]
+                    session_id = str(best_live.get("session_id") or "")
             if peer and existing_peer_row is None:
                 for p in peers:
                     if p["peer_id"] == peer:
                         existing_peer_row = p
+                        if not session_id and p.get("session_id"):
+                            session_id = str(p["session_id"])
                         break
     except Exception:
         pass
@@ -1386,6 +1506,16 @@ def detect_connecting_session(
             peer = f"claude-{cl_sid[:8]}"
         else:
             peer = f"{vendor}-{cl_pid or agy_pid or os.getppid()}"
+
+    if peer and existing_peer_row is None:
+        try:
+            if store is not None and store.db_path.exists():
+                for p in store.list_peers():
+                    if p["peer_id"] == peer:
+                        existing_peer_row = p
+                        break
+        except Exception:
+            pass
 
     is_headless = bool(
         is_headless_proc
@@ -1427,6 +1557,8 @@ def detect_connecting_session(
         "git_branch": git_branch,
         "model": model,
         "existing_role": (existing_peer_row or {}).get("role") or "",
+        "existing_transport": (existing_peer_row or {}).get("transport") or "",
+        "existing_status": (existing_peer_row or {}).get("status") or "",
         "is_headless_worker": is_headless,
         "should_auto_adopt": bool(is_agent_session and not is_headless),
     }

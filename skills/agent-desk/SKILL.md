@@ -2,11 +2,14 @@
 name: agent-desk
 description: >-
   Lightweight multi-agent session coordinator, cross-model delegation runner,
+  mid-turn context/status & interrupt controller, live open-window bridge,
   write-fenced file lease board, and JetBrains Darcula-Darker monitor dashboard
   for Claude Code, Antigravity, and other coding CLIs. Use whenever asked to
   delegate research, critique an algorithm/solution, hunt holes across models,
-  run a cross-vendor code review, coordinate parallel sessions without token
-  waste, lock/lease files, or open the Agent Desk monitor UI.
+  run a cross-vendor code review, add supplementary context to a previous
+  message or running task, ask a working agent for live status, interrupt/steer
+  an active agent mid-turn, coordinate live Antigravity/Claude windows without
+  token waste, lock/lease files, or open the Agent Desk monitor UI.
 ---
 
 # Agent Desk (`agent-desk`)
@@ -29,10 +32,18 @@ DESK="${AGENT_DESK_BIN:-$(command -v desk || echo "$HOME/.local/bin/desk")}"
 2. **Pointer-First (`--ptr`)**: Never paste code, diffs, or multi-paragraph summaries into `--msg`. Write detailed findings to a file and pass `path/to/file.py#L10-45` or an artifact `.md` path. Over-budget payloads auto-spill to `~/.agent-desk/artifacts/`.
 3. **No Empty Acks**: `"ok"`, `"got it"`, `"thanks"` are rejected (`ERR_EMPTY_ACK`). Communicate **only** on the **Sync Points & Wire Kinds**:
    - **1. Start / Dispatch** (`KIND:DISPATCH` — `delegate`, `task-create`, `lease`)
-   - **2. Non-Stopping Error & Missing-Data Report** (`KIND:ERROR`, `KIND:NEED_DATA` with `CHECK:keep-going` — worker keeps its process running on all accessible work while informing `@initiator` what errored or what extra data/files/diffs to prepare; `KIND:BLOCKED` only when 100% blocked)
-   - **3. Interface Change / Human Gate** (`KIND:CONTRACT`, `KIND:NEEDS_USER` via `gate`)
-   - **4. Verdict / Finish** (`KIND:VERDICT`, `KIND:DONE`, `KIND:HANDOFF` with auto script diff/check + 1-line `--verdict`)
-4. **Spawned & Reused Worker Resilience Rule (KEEP GOING ON ERROR)**:
+   - **2. Non-Disruptive Additional Context** (`KIND:CONTEXT` via `desk add-context` / `desk context` — amends a previous message or active task with extra constraints, notes, or `--ptr` slices mid-turn **without** canceling in-flight tool calls or restarting progress)
+   - **3. Mid-Turn Status Check & Reply** (`KIND:STATUS_REQ` via `desk ask-status`, `KIND:STATUS_REPLY` via `desk status-reply` — non-disruptive progress check answered mid-turn while continuing active work)
+   - **4. Urgent Mid-Turn Interrupt** (`KIND:INTERRUPT` with `CHECK:interrupt:steer` or `CHECK:interrupt:abort` via `desk interrupt` — delivered immediately before the next tool/model step to pivot direction or stop execution)
+   - **5. Non-Stopping Error & Missing-Data Report** (`KIND:ERROR`, `KIND:NEED_DATA` with `CHECK:keep-going` — worker keeps its process running on all accessible work while informing `@initiator` what errored or what extra data/files/diffs to prepare; `KIND:BLOCKED` only when 100% blocked)
+   - **6. Interface Change / Human Gate** (`KIND:CONTRACT`, `KIND:NEEDS_USER` via `gate`)
+   - **7. Verdict / Finish** (`KIND:VERDICT`, `KIND:DONE`, `KIND:HANDOFF` with auto script diff/check + 1-line `--verdict`)
+4. **Mandatory Mid-Turn Context, Interrupt & Status-Question Compliance**:
+   - When a hook injects `[AGENT-DESK ADDITIONAL CONTEXT]`, **keep your current progress going** and fold the added constraints/notes and `Added PTR` slices directly into your ongoing work (do not restart from scratch).
+   - When a hook injects `[AGENT-DESK URGENT INTERRUPT (STEER)]`, **immediately stop your outdated sub-step/plan**, pivot to the steered instructions, and confirm via `$DESK status-reply` (or `$DESK send --kind RESPONSE` when steered by `@user`).
+   - When a hook injects `[AGENT-DESK URGENT ABORT INTERRUPT]`, **stop immediately** without running any further tools or file edits.
+   - When a hook injects `[AGENT-DESK MID-TURN STATUS QUESTION]`, run one concise `$DESK status-reply --to @<requester> --task <T-id> --msg "<1-line progress, active file/step, blockers>"` call and **continue your current task**.
+5. **Spawned & Reused Worker Resilience Rule (KEEP GOING ON ERROR)**:
    - A spawned or reused agent **MUST NOT stop or abort its entire task** when a single file, external directory, command, or permission fails! It must **keep its process going**, finish analyzing everything accessible, and report the error + needed data back to `@initiator`:
      - In headless output lines right below `VERDICT:`:
        `ERROR_REPORT: <exact failed file/tool/command>`
@@ -125,12 +136,46 @@ Supported `--kind` values:
 - `ideate` — 3 non-obvious alternative approaches with trade-offs
 - `implement` — Write changes inside leased files (`readonly=false`)
 
-### 2. Adopt Live Interactive Sessions & Coordinate Peers
-Connect an already-open Claude Code or Antigravity session to the board:
+### 2. Live Auto-Connected Windows, Adding Context to Previous Messages, Status Questions & Interrupts
+Open Antigravity Desktop/IDE chats and Claude Code terminals **auto-connect to the Agent Desk board automatically** on every hook event (`SessionStart`, `PreInvocation`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop`) as `LIVE WINDOW` peers — no manual `desk adopt` needed (use `desk adopt --as <alias>` only when you want a custom friendly handle).
+
+Choose the right mid-turn action:
+- **`add-context` (`+ Context`)**: Non-disruptive — appends extra facts, constraints, or `--ptr` file slices to your **previous message / active task** without canceling in-flight tools or resetting work.
+- **`ask-status` (`? Status`)**: Non-disruptive — returns an instant live telemetry snapshot and asks a 1-line progress question mid-turn.
+- **`interrupt --mode steer|abort` (`⚡ Steer` / `■ Stop`)**: Disruptive — cancels the next pending tool call in `PreToolUse` to pivot direction (`steer`) or halt execution (`abort`).
 
 ```bash
+# List auto-connected open Antigravity & Claude windows (and their current live tool/action):
+$DESK windows
+
+# Optional: assign a friendly alias to your current live window:
 $DESK adopt --as ag-lead --role lead
-$DESK inbox --as ag-lead
+
+# Delegate or message an open live window directly (delivered mid-turn via hook!):
+$DESK delegate --to @ag-lead --kind critique \
+  --title "Sanity-check lock ordering in store.py" \
+  --ptr skills/agent-desk/agent_desk/store.py#L730-825
+
+# Append additional context / extra file pointers to the previous message or active task (non-disruptive):
+$DESK add-context --to @cl-api \
+  --ptr skills/agent-desk/agent_desk/inspector.py#L38-95 \
+  --msg "Also account for Win32 CreateToolhelp32Snapshot parent PIDs"
+# (Pass --wake-if-idle if the target is a background CLI worker that may have already finished its turn)
+
+# Ask a working agent a non-disruptive status question (returns instant live telemetry snapshot
+# immediately AND queues a mid-turn STATUS_REQ answered on its next tool/model boundary):
+$DESK ask-status --to @cl-api --msg "Current progress on migration & any blockers?" --wait --timeout 25
+
+# Reply to a mid-turn status question in 1 command while keeping your active task going:
+$DESK status-reply --to @ag-lead --task T-004 --msg "70% done; editing server.py#L640, 0 blockers"
+
+# Interrupt a working agent mid-turn to STEER its approach (cancels next outdated tool call via PreToolUse):
+$DESK interrupt --to @cl-api --mode steer --task T-004 \
+  --ptr specs/api-v2.yaml#L1-45 \
+  --msg "Switch to v2 cursor pagination instead of offset"
+
+# Interrupt a working agent or headless worker to ABORT / STOP immediately:
+$DESK interrupt --to @agy-t-005 --mode abort --task T-005 --msg "Cancel audit; requirements changed"
 ```
 
 Send a compact `<=40-token` pointer message between live peers:
@@ -167,12 +212,16 @@ $DESK gate --as ag-lead --task T-002 \
 ```
 *(Unanswered gates fail closed after timeout; only the human UI or `desk gate-resolve --human` can resolve them.)*
 
-### 5. Monitor Dashboard, Transcript User Prompt & Session Inspection
-Print or open the JetBrains Darcula-Darker live monitor (`Comm Overhead %`, `Signal Ratio`, `Needs-User` gate bar, conflict radar, `USER INPUT` graph node with `PROMPT` + `RESPONSE` arrows, and docked Transcript Window with live user prompt box):
+### 5. Monitor Dashboard, Transcript User Prompt, + Context, Live Status & Interrupt Controls
+Print or open the JetBrains Darcula-Darker live monitor (`LIVE` window badges, `+ Context` / `? Status` / `⚡ Steer` / `■ Stop` controls in the docked Transcript Window, `Comm Overhead %`, `Signal Ratio`, `Needs-User` gate bar, conflict radar, and `USER INPUT` / `CONTEXT` / `STATUS_REQ` / `STATUS_REPLY` / `INTERRUPT` graph edges):
 ```bash
 $DESK status
+$DESK windows
 $DESK ui
 $DESK prompt --to @cl-lead --msg "Summarize current lock invariants" --human
+$DESK add-context --to @cl-lead --ptr src/locks.rs#L1-50 --msg "Include Windows flock fallback" --human
+$DESK ask-status --to @cl-lead --human
+$DESK interrupt --to @cl-lead --mode steer --msg "Focus only on Windows Win32 paths" --human
 $DESK pointer src/auth/token.py#L15-45
 ```
 

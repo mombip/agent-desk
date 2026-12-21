@@ -101,8 +101,9 @@ def _install_antigravity_hooks_plugin(home: Path) -> str:
     guard_cmd = {"type": "command", "command": f'{py} "{DESK_PY}" hook-guard', "timeout": 5}
     hooks_payload = {
         "agent-desk": {
+            "SessionStart": [check_cmd],
             "PreInvocation": [check_cmd],
-            "PreToolUse": [{"matcher": "edit_file|write_file", "hooks": [guard_cmd]}],
+            "PreToolUse": [{"matcher": "*", "hooks": [guard_cmd]}],
             "Stop": [check_cmd],
         }
     }
@@ -142,6 +143,11 @@ def _merge_claude_settings_hooks(home: Path) -> str:
         hooks_root[event_name] = filtered
 
     _upsert_hook_group(
+        "SessionStart",
+        "hook-check",
+        {"hooks": [{"type": "command", "command": check_cmd_str, "timeout": 5}]},
+    )
+    _upsert_hook_group(
         "UserPromptSubmit",
         "hook-check",
         {"hooks": [{"type": "command", "command": check_cmd_str, "timeout": 5}]},
@@ -150,8 +156,16 @@ def _merge_claude_settings_hooks(home: Path) -> str:
         "PreToolUse",
         "hook-guard",
         {
-            "matcher": "Edit|Write|MultiEdit",
+            "matcher": "*",
             "hooks": [{"type": "command", "command": guard_cmd_str, "timeout": 5}],
+        },
+    )
+    _upsert_hook_group(
+        "PostToolUse",
+        "hook-check",
+        {
+            "matcher": "*",
+            "hooks": [{"type": "command", "command": check_cmd_str, "timeout": 5}],
         },
     )
     _upsert_hook_group(

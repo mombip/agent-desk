@@ -8,8 +8,10 @@ Lightweight, zero-dependency multi-agent session coordinator, cross-model review
 - **Token-Minimized Wire Protocol (`<= 40 tokens` / `<= 300 chars`)**:
   - `KIND:<kind> | TASK:<id> | PTR:<path#L1-40> | CHECK:<badge> | MSG:<1-line summary>`
   - Rejects empty acknowledgements (`ERR_EMPTY_ACK`), strips conversational pleasantries, and **auto-spills** long text/code blocks into `~/.agent-desk/artifacts/*.md` pointers.
-- **Zero-Token Edge Layer**:
+- **Zero-Token Edge Layer + Mid-Turn Delivery & Live Open-Window Bridge**:
   - Lifecycle hooks (`desk hook-check` & `desk hook-guard`) read SQLite WAL in `<3 ms`, always exit `0`, and emit `{}` (`0` tokens) when idle.
+  - **Auto-Connected Live Windows (`desk windows`)**: Open Antigravity Desktop/IDE chats and Claude Code terminals automatically register and heartbeat themselves onto the `peers` board (`LIVE` badge) on `SessionStart`, `PreInvocation`, `UserPromptSubmit`, `PreToolUse(*)`, `PostToolUse(*)`, and `Stop` — with Win32 `CreateToolhelp32Snapshot` & `/proc` ancestor session matching so subshells never mint phantom peers.
+  - **Mid-Turn Context Amendments, Status Questions & Urgent Interrupts (`desk add-context`, `desk ask-status`, `desk status-reply`, `desk interrupt --mode steer|abort`)**: Append non-disruptive supplementary context/pointers onto a previous message or active task (`KIND:CONTEXT`), query any working agent for an instant zero-wait telemetry snapshot plus a mid-turn `STATUS_REPLY`, or interrupt an active turn mid-flight (`PreToolUse(*)` tool cancellation + `PreInvocation(all invocationNum)` / `PostToolUse` injection, `terminationBehavior: "terminate"` on Antigravity `abort`, and cross-platform process-tree termination on headless workers).
   - CLI-first (`0` baseline context tokens) + optional **3-tool stdio MCP server** (`desk mcp`: `desk_sync`, `desk_task`, `desk_send`, ~110 schema tokens total).
 - **Cross-Model Delegation & Warm Subagent Reuse (`desk delegate`, `desk workers`)**:
   - Non-blocking async or `--wait` execution of `hole_hunt`, `critique`, `code_review`, `research`, `ideate`, and `implement` across opposite vendors (`claude -p [--resume]`, `agy -p [--conversation]`, `codex`, or custom commands).
@@ -21,15 +23,16 @@ Lightweight, zero-dependency multi-agent session coordinator, cross-model review
   - Fail-closed timeout + `0600 ~/.agent-desk/ui.secret` verification so agents cannot self-approve human gates.
 - **Obsidian / JetBrains Darcula-Darker style inspired Monitor UI (`Workbench`, `Flowchart`, `Sequence`, `Split`)**:
   - Persistent multi-level `Agent Relations` initiator tree with folding, resizable panes, and docked bottom inspector (`Final Response & Transcript`, `Commands & Tools`, `Background & Stream Log`, `Resources & Files`, `Communications`, `Pointer / Artifact`).
-  - **Direct User Prompt Input in Transcript Window**: Send messages directly from the user to any agent (`Auto`, `Run CLI Turn (--resume)`, or `Live Inbox (Hook)`, human-verified via `ui.secret` / `desk prompt --human`), with live response streaming into the transcript.
+  - **Direct User Prompt, + Context, Live Status & Mid-Turn Interrupt Controls in Transcript Window**: Send prompts (`Send ⏎`), append additional context to a previous message/task (`+ Context`), request non-disruptive live progress (`? Status`), pivot an active turn (`⚡ Steer`), or stop execution (`■ Stop`) directly from the Transcript Window (human-verified via `ui.secret`), with `CONTEXT`, `STATUS_REQ`, `STATUS_REPLY`, and `INTERRUPT` edges rendered across Flowchart and Sequence views.
   - **Interactive Flowchart**: Unlimited 2D canvas panning & cursor-centered `Ctrl+Scroll` zoom, free node/group dragging & corner resizing, detachable initiator lanes, dedicated **`⌨ USER INPUT`** node with separate directed **`PROMPT`** (message) & **`RESPONSE`** edges, `Aggregate lines` bundling with full communication drill-down, and top **Timeline** axis with event marks and live-following `From` / `To` sliders.
   - **Group Sequence Diagram**: **`⌨ USER INPUT (@user)`** lifeline on the far left alongside group initiators, interactive lifeline drag reordering, `PROMPT` / return `RESPONSE` arrows, and activation bars.
 
 ## Quick Install & Verify
 
 ```bash
-bash skills/agent-desk/scripts/install_links.sh
-python3 -m unittest discover -s tests -v
+python skills/agent-desk/scripts/install_links.py
+python -m unittest discover -s tests -v
 desk status
+desk windows
 desk ui
 ```

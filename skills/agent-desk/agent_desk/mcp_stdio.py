@@ -30,16 +30,16 @@ TOOLS_SCHEMA = [
     },
     {
         "name": "desk_task",
-        "description": "Manage tasks/leases: op=delegate|done|handoff|claim|release|gate.",
+        "description": "Manage tasks/leases/control: op=delegate|done|handoff|claim|release|gate|add_context|ask_status|interrupt.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "op": {"type": "string", "enum": ["delegate", "done", "handoff", "claim", "release", "gate"]},
+                "op": {"type": "string", "enum": ["delegate", "done", "handoff", "claim", "release", "gate", "add_context", "ask_status", "interrupt"]},
                 "peer": {"type": "string"},
                 "task_id": {"type": "string"},
-                "kind": {"type": "string", "description": "research|critique|hole_hunt|ideate|code_review|implement"},
+                "kind": {"type": "string", "description": "research|critique|hole_hunt|ideate|code_review|implement (or steer|abort for interrupt)"},
                 "to": {"type": "string", "description": "Target vendor (auto|claude|agy) or @peer"},
-                "title": {"type": "string", "description": "Task title, 1-line verdict, or gate question"},
+                "title": {"type": "string", "description": "Task title, 1-line verdict, added context, gate/status question, or interrupt reason"},
                 "ptrs": {"type": "array", "items": {"type": "string"}, "description": "file#L1-40 or path globs"},
                 "contract": {"type": "string"},
                 "check_cmd": {"type": "string"},
@@ -55,7 +55,7 @@ TOOLS_SCHEMA = [
             "properties": {
                 "peer": {"type": "string"},
                 "to": {"type": "string", "description": "@peer_id, @user, or @all"},
-                "kind": {"type": "string", "enum": ["DISPATCH", "CONTRACT", "BLOCKED", "VERDICT", "DONE", "RESPONSE", "QUESTION", "ANSWER", "HANDOFF"]},
+                "kind": {"type": "string", "enum": ["DISPATCH", "CONTEXT", "STATUS_REQ", "STATUS_REPLY", "INTERRUPT", "CONTRACT", "BLOCKED", "VERDICT", "DONE", "RESPONSE", "QUESTION", "ANSWER", "HANDOFF"]},
                 "msg": {"type": "string", "description": "<=180 chars; use ptr for files/reports"},
                 "task_id": {"type": "string"},
                 "ptr": {"type": "string"},
@@ -85,6 +85,8 @@ def _auto_adopt_mcp(
     )
     eff_vendor = explicit_vendor or (info["vendor"] if info["vendor"] != "cli" else "mcp")
     if info.get("should_auto_adopt"):
+        prev_tr = info.get("existing_transport") or ""
+        prev_st = info.get("existing_status") or ""
         try:
             _api_call(
                 url,
@@ -94,13 +96,13 @@ def _auto_adopt_mcp(
                     "peer_id": info["peer_id"],
                     "vendor": eff_vendor,
                     "role": info.get("existing_role") or "lead",
-                    "transport": "mcp",
+                    "transport": "live-hook" if prev_tr == "live-hook" else "mcp",
                     "session_id": info["session_id"],
                     "pid": info["pid"],
                     "cwd": info["cwd"],
                     "git_branch": info["git_branch"],
                     "model": info["model"],
-                    "status": "active",
+                    "status": "running" if prev_st == "running" else "active",
                 },
             )
         except Exception:
@@ -205,7 +207,69 @@ def _handle_tool_call(name: str, args: Dict[str, Any]) -> str:
             )
             if not res.get("ok"):
                 return f"ERR: {res.get('error')}"
+            if res.get("mode") == "peer_inbox":
+                return f"DELEGATED {res['task']['task_id']} -> @{res['task'].get('assignee_peer')} (live window inbox)"
             return f"DELEGATED {res['task']['task_id']} -> worker {res['worker']['worker_id']} ({res['worker']['vendor']})"
+
+        if op == "add_context":
+            res = _api_call(
+                url,
+                "POST",
+                "/api/session/add-context",
+                {
+                    "from_peer": peer,
+                    "to_peer": str(args.get("to") or ""),
+                    "context": str(args.get("title") or ""),
+                    "input_ptrs": ptrs,
+                    "task_id": str(args.get("task_id") or "-"),
+                },
+            )
+            if not res.get("ok"):
+                return f"ERR: {res.get('error')}"
+            return (
+                f"CONTEXT_ADDED @{res['peer_id']} [task={res.get('task_id')} prev_msg=#{res.get('prev_msg_id') or 0} "
+                f"via={res.get('delivery')}] #{res['message']['msg_id']}: {res['message']['wire_text']}"
+            )
+
+        if op == "ask_status":
+            res = _api_call(
+                url,
+                "POST",
+                "/api/session/ask-status",
+                {
+                    "from_peer": peer,
+                    "to_peer": str(args.get("to") or ""),
+                    "question": str(args.get("title") or "Report current progress, active step, and blockers."),
+                    "task_id": str(args.get("task_id") or "-"),
+                    "ptr": ptrs[0] if ptrs else "-",
+                },
+            )
+            if not res.get("ok"):
+                return f"ERR: {res.get('error')}"
+            snap = res.get("snapshot") or {}
+            return (
+                f"STATUS_SNAPSHOT @{res['peer_id']} [{snap.get('window_kind')}/{snap.get('status')}] "
+                f"action={snap.get('current_action')} | tok={snap.get('total_tokens', 0)} | queued STATUS_REQ #{res['message']['msg_id']}"
+            )
+
+        if op == "interrupt":
+            imode = "abort" if str(args.get("kind") or "").lower() == "abort" else "steer"
+            res = _api_call(
+                url,
+                "POST",
+                "/api/session/interrupt",
+                {
+                    "from_peer": peer,
+                    "to_peer": str(args.get("to") or ""),
+                    "mode": imode,
+                    "reason": str(args.get("title") or "Course correction"),
+                    "task_id": str(args.get("task_id") or "-"),
+                    "ptr": ptrs[0] if ptrs else "-",
+                },
+            )
+            if not res.get("ok"):
+                return f"ERR: {res.get('error')}"
+            return f"INTERRUPTED @{res['peer_id']} [mode={res['mode']} via={res.get('delivery')}] #{res['message']['msg_id']}"
 
         if op == "done":
             res = _api_call(

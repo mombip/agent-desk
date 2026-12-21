@@ -15,24 +15,32 @@ MAX_INLINE_MSG_CHARS = 140
 TARGET_MAX_TOKENS = 40
 
 VALID_KINDS = {
-    "DISPATCH",    # Sync point 1: assign task / review / research
-    "PROMPT",      # Human user prompt sent directly to an agent
-    "CONTRACT",    # Sync point 2a: pin or update shared contract/spec
-    "NEEDS_USER",  # Sync point 2b: human decision gate
-    "BLOCKED",     # Sync point 2c: hard block on lease/conflict/zero-progress dependency
-    "ERROR",       # Sync point 2d: worker error report to initiator (worker keeps going if possible)
-    "NEED_DATA",   # Sync point 2e: worker asks initiator to prepare extra files/diffs/context
-    "VERDICT",     # Sync point 3a: critique / review / hole-hunt conclusion
-    "DONE",        # Sync point 3b: task finished with pointer + diff/test stat
-    "RESPONSE",    # Agent response back to a human user prompt
-    "QUESTION",    # Batched numbered question(s)
-    "ANSWER",      # Direct answer to QUESTION, NEED_DATA, or NEEDS_USER
-    "HANDOFF",     # Explicit artifact pointer handoff
+    "DISPATCH",      # Sync point 1: assign task / review / research
+    "PROMPT",        # Human user prompt sent directly to an agent
+    "CONTEXT",       # Non-disruptive additional context amending a previous message or active task
+    "STATUS_REQ",    # Mid-turn or live status check question to an agent
+    "STATUS_REPLY",  # Concise 1-line live status reply from a working agent
+    "INTERRUPT",     # Urgent mid-turn steer/redirect or abort signal
+    "CONTRACT",      # Sync point 2a: pin or update shared contract/spec
+    "NEEDS_USER",    # Sync point 2b: human decision gate
+    "BLOCKED",       # Sync point 2c: hard block on lease/conflict/zero-progress dependency
+    "ERROR",         # Sync point 2d: worker error report to initiator (worker keeps going if possible)
+    "NEED_DATA",     # Sync point 2e: worker asks initiator to prepare extra files/diffs/context
+    "VERDICT",       # Sync point 3a: critique / review / hole-hunt conclusion
+    "DONE",          # Sync point 3b: task finished with pointer + diff/test stat
+    "RESPONSE",      # Agent response back to a human user prompt
+    "QUESTION",      # Batched numbered question(s)
+    "ANSWER",        # Direct answer to QUESTION, NEED_DATA, or NEEDS_USER
+    "HANDOFF",       # Explicit artifact pointer handoff
 }
 
 STATE_CHANGE_KINDS = {
     "DISPATCH",
     "PROMPT",
+    "CONTEXT",
+    "STATUS_REQ",
+    "STATUS_REPLY",
+    "INTERRUPT",
     "CONTRACT",
     "NEEDS_USER",
     "BLOCKED",
@@ -138,7 +146,10 @@ def pack_message(
 
     raw_text = (summary or "").strip()
     raw_chars = len(raw_text)
-    is_human_turn = norm_kind in ("PROMPT", "RESPONSE") or sender.lstrip("@") in ("user", "human")
+    is_human_turn = (
+        norm_kind in ("PROMPT", "CONTEXT", "RESPONSE", "STATUS_REQ", "STATUS_REPLY", "INTERRUPT")
+        or sender.lstrip("@") in ("user", "human")
+    )
 
     if not is_human_turn and EMPTY_ACK_PATTERNS.match(raw_text) and ptr in ("", "-"):
         raise ProtocolError(

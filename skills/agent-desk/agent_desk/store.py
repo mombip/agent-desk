@@ -556,6 +556,108 @@ class DeskStore:
         finally:
             conn.close()
 
+    def append_task_context(
+        self,
+        *,
+        to_peer: str,
+        from_peer: str,
+        context_text: str,
+        task_id: str = "-",
+        ptrs: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Amend the previous message or active/latest task sent to `to_peer` with supplementary context & pointers."""
+        clean_to = to_peer.lstrip("@")
+        clean_from = from_peer.lstrip("@")
+        in_ptrs = [p.strip() for p in (ptrs or []) if p and p.strip() and p.strip() != "-"]
+        now = time.time()
+        conn = self._connect()
+        try:
+            prev_msg_row = None
+            if task_id and task_id != "-":
+                prev_msg_row = conn.execute(
+                    "SELECT * FROM messages WHERE to_peer = ? AND task_id = ? ORDER BY msg_id DESC LIMIT 1",
+                    (clean_to, task_id),
+                ).fetchone()
+            if prev_msg_row is None and clean_from:
+                sender_set = (
+                    ("user", "human", "desk-ui")
+                    if clean_from in ("user", "human", "desk-ui")
+                    else (clean_from,)
+                )
+                ph = ",".join("?" for _ in sender_set)
+                prev_msg_row = conn.execute(
+                    f"SELECT * FROM messages WHERE to_peer = ? AND from_peer IN ({ph}) ORDER BY msg_id DESC LIMIT 1",
+                    (clean_to, *sender_set),
+                ).fetchone()
+            if prev_msg_row is None:
+                prev_msg_row = conn.execute(
+                    "SELECT * FROM messages WHERE to_peer = ? ORDER BY msg_id DESC LIMIT 1",
+                    (clean_to,),
+                ).fetchone()
+            prev_msg = dict(prev_msg_row) if prev_msg_row else None
+
+            task_row = None
+            eff_tid = (
+                task_id
+                if (task_id and task_id != "-")
+                else (
+                    str(prev_msg["task_id"])
+                    if (prev_msg and prev_msg.get("task_id") not in (None, "", "-"))
+                    else ""
+                )
+            )
+            if eff_tid:
+                task_row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (eff_tid,)).fetchone()
+            if task_row is None:
+                task_row = conn.execute(
+                    """
+                    SELECT * FROM tasks
+                    WHERE assignee_peer = ? AND status IN ('running', 'queued', 'needs_user')
+                    ORDER BY updated_at DESC LIMIT 1
+                    """,
+                    (clean_to,),
+                ).fetchone()
+            if task_row is None:
+                task_row = conn.execute(
+                    "SELECT * FROM tasks WHERE assignee_peer = ? ORDER BY updated_at DESC LIMIT 1",
+                    (clean_to,),
+                ).fetchone()
+
+            updated_task = None
+            if task_row is not None:
+                tid = task_row["task_id"]
+                try:
+                    cur_ptrs = json.loads(task_row["input_ptrs_json"] or "[]")
+                except Exception:
+                    cur_ptrs = []
+                for p in in_ptrs:
+                    if p not in cur_ptrs:
+                        cur_ptrs.append(p)
+                try:
+                    cur_meta = json.loads(task_row["meta_json"] or "{}")
+                except Exception:
+                    cur_meta = {}
+                addenda = list(cur_meta.get("added_context") or [])
+                addenda.append(
+                    {
+                        "from_peer": clean_from,
+                        "text": context_text,
+                        "ptrs": in_ptrs,
+                        "prev_msg_id": prev_msg["msg_id"] if prev_msg else 0,
+                        "ts": now,
+                    }
+                )
+                cur_meta["added_context"] = addenda
+                conn.execute(
+                    "UPDATE tasks SET input_ptrs_json = ?, meta_json = ?, updated_at = ? WHERE task_id = ?",
+                    (json.dumps(cur_ptrs), json.dumps(cur_meta), now, tid),
+                )
+                updated_task = dict(conn.execute("SELECT * FROM tasks WHERE task_id = ?", (tid,)).fetchone())
+
+            return {"task": updated_task, "prev_message": prev_msg}
+        finally:
+            conn.close()
+
     # -------------------- MESSAGES --------------------
 
     def send_message(
@@ -609,6 +711,67 @@ class DeskStore:
             row = dict(conn.execute("SELECT * FROM messages WHERE msg_id = ?", (cur.lastrowid,)).fetchone())
             row["spilled_path"] = packed.spilled_path
             return row
+        finally:
+            conn.close()
+
+    def recv_unread_for_candidates(
+        self,
+        candidate_peers: List[str],
+        *,
+        mark_read: bool = True,
+        only_kinds: Optional[List[str]] = None,
+        limit: int = 12,
+    ) -> List[Dict[str, Any]]:
+        """Fetch unread messages across one or more peer aliases (e.g. adopted alias + session handle)."""
+        cleaned = []
+        for p in candidate_peers:
+            cp = (p or "").strip().lstrip("@")
+            if cp and cp not in cleaned:
+                cleaned.append(cp)
+        if not cleaned:
+            return []
+        now = time.time()
+        conn = self._connect()
+        try:
+            placeholders = ",".join("?" for _ in cleaned)
+            kind_clause = ""
+            params: List[Any] = list(cleaned) + list(cleaned) + list(cleaned)
+            if only_kinds:
+                k_ph = ",".join("?" for _ in only_kinds)
+                kind_clause = f" AND m.kind IN ({k_ph})"
+                params.extend(only_kinds)
+            params.append(limit)
+            rows = conn.execute(
+                f"""
+                SELECT m.* FROM messages m
+                WHERE (m.to_peer IN ({placeholders}) OR m.to_peer = '@all')
+                  AND m.from_peer NOT IN ({placeholders})
+                  AND NOT EXISTS (
+                      SELECT 1 FROM message_reads mr
+                      WHERE mr.msg_id = m.msg_id AND mr.peer_id IN ({placeholders})
+                  )
+                  {kind_clause}
+                ORDER BY m.msg_id ASC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+            out = [dict(r) for r in rows]
+            if mark_read and out:
+                for m in out:
+                    for cp in cleaned:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO message_reads(msg_id, peer_id, read_at) VALUES (?, ?, ?)",
+                            (m["msg_id"], cp, now),
+                        )
+                    if m["first_read_at"] == 0:
+                        dms = round(max(0.1, (now - m["created_at"]) * 1000.0), 2)
+                        conn.execute(
+                            "UPDATE messages SET first_read_at = ?, delivery_ms = ? WHERE msg_id = ?",
+                            (now, dms, m["msg_id"]),
+                        )
+                        m["delivery_ms"] = dms
+            return out
         finally:
             conn.close()
 

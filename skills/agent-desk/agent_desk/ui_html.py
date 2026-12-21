@@ -629,37 +629,228 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     background: var(--bg-panel); border: 1px solid var(--border);
     border-left: 2px solid #3c4352; border-radius: 4px; padding: 6px 8px; font-size: 12px;
   }
-  .msg-item.kind-VERDICT, .msg-item.kind-DONE, .msg-item.kind-RESPONSE, .msg-item.kind-ANSWER { border-left-color: var(--green); }
+  .msg-item.kind-VERDICT, .msg-item.kind-DONE, .msg-item.kind-RESPONSE, .msg-item.kind-ANSWER, .msg-item.kind-STATUS_REPLY { border-left-color: var(--green); }
   .msg-item.kind-PROMPT { border-left-color: #e0af68; }
+  .msg-item.kind-CONTEXT { border-left-color: #b48ead; }
+  .msg-item.kind-STATUS_REQ { border-left-color: #5bc0de; }
+  .msg-item.kind-INTERRUPT { border-left-color: #f07178; }
   .msg-item.kind-NEEDS_USER, .msg-item.kind-QUESTION, .msg-item.kind-NEED_DATA { border-left-color: var(--amber); }
   .msg-item.kind-BLOCKED, .msg-item.kind-ERROR { border-left-color: var(--red); }
   .msg-item.kind-DISPATCH { border-left-color: #6292d9; }
+  .badge-live-win {
+    background: rgba(91, 192, 222, 0.14); color: #7fd4ec;
+    border: 1px solid rgba(91, 192, 222, 0.34); font-size: 9.2px; padding: 0 4px;
+  }
+  .badge-context {
+    background: rgba(180, 142, 173, 0.16); color: #debfe0;
+    border: 1px solid rgba(180, 142, 173, 0.36);
+  }
+  .btn-context-add {
+    border-color: rgba(180, 142, 173, 0.45); color: #d8b8da; background: rgba(180, 142, 173, 0.12);
+  }
+  .btn-context-add:hover { background: rgba(180, 142, 173, 0.25); color: #fff; }
+  .btn-status-ask {
+    border-color: rgba(91, 192, 222, 0.42); color: #8ad8ef; background: rgba(91, 192, 222, 0.10);
+  }
+  .btn-status-ask:hover { background: rgba(91, 192, 222, 0.22); color: #fff; }
+  .btn-steer {
+    border-color: rgba(224, 175, 104, 0.45); color: #e8be7b; background: rgba(224, 175, 104, 0.11);
+  }
+  .btn-steer:hover { background: rgba(224, 175, 104, 0.24); color: #fff; }
+  .btn-stop-danger {
+    border-color: rgba(235, 97, 97, 0.45); color: #f08282; background: rgba(235, 97, 97, 0.12);
+  }
+  .btn-stop-danger:hover { background: rgba(235, 97, 97, 0.26); color: #fff; }
   .msg-wire {
     font-family: var(--mono); font-size: 11px; color: var(--fg-bright);
     word-break: break-word; line-height: 1.45; margin-top: 4px;
   }
 
-  /* Transcript Window User Prompt Input Area */
+  /* Transcript Window Modern Unified Prompt Composer (Claude/Antigravity Card Style) */
   .transcript-prompt-bar {
-    display: none; flex-direction: column; gap: 5px; flex-shrink: 0;
-    padding: 7px 12px 9px 12px; background: var(--bg-header);
-    border-top: 1px solid var(--border-strong);
+    display: none; flex-direction: column; gap: 6px; flex-shrink: 0;
+    padding: 8px 14px 11px 14px; background: #101114;
+    border-top: 1px solid rgba(255, 255, 255, 0.05);
   }
   .transcript-prompt-bar.visible { display: flex; }
-  .prompt-meta-row {
-    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
-    font-family: var(--mono); font-size: 10.8px; color: var(--fg-muted);
+  .composer-shell {
+    display: flex; flex-direction: column; gap: 9px;
+    background: #17171a;
+    border: 1px solid rgba(198, 120, 91, 0.48);
+    border-radius: 16px;
+    padding: 11px 12px 9px 16px;
+    box-shadow: 0 4px 18px rgba(0, 0, 0, 0.34);
+    transition: border-color 0.16s ease, box-shadow 0.16s ease, background 0.16s ease;
   }
-  .prompt-input-row {
-    display: flex; align-items: flex-end; gap: 6px;
+  .composer-shell:focus-within {
+    background: #18181c;
+    border-color: rgba(220, 137, 105, 0.82);
+    box-shadow: 0 0 0 3px rgba(204, 120, 92, 0.11), 0 8px 24px rgba(0, 0, 0, 0.44);
+  }
+  .composer-editor-wrap {
+    position: relative; display: flex; align-items: flex-start; min-height: 24px;
   }
   .prompt-textarea {
-    flex: 1; min-height: 30px; max-height: 108px; resize: vertical;
-    background: var(--bg-input); border: 1px solid var(--border-strong);
-    border-radius: 4px; padding: 6px 9px; color: #d5d9e2; outline: none;
-    font-family: var(--sans); font-size: 12.2px; line-height: 1.4;
+    width: 100%; min-height: 24px; max-height: 124px; resize: none;
+    background: transparent; border: none; border-radius: 0;
+    padding: 1px 4px 1px 0; margin: 0; color: #ededf0; caret-color: #f0a07c; outline: none;
+    font-family: var(--sans); font-size: 13.8px; line-height: 1.48; z-index: 2;
   }
-  .prompt-textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 1px rgba(47, 101, 202, 0.28); }
+  .prompt-textarea:focus { border: none; box-shadow: none; }
+  .composer-ghost-overlay {
+    position: absolute; left: 0; top: 1px; right: 6px;
+    display: flex; align-items: center; gap: 8px;
+    pointer-events: none; overflow: hidden; white-space: nowrap; z-index: 3;
+  }
+  .composer-ghost-overlay.hidden-ghost { display: none; }
+  .composer-ghost-text {
+    color: #8b8d97; font-style: italic; font-family: var(--sans);
+    font-size: 13.6px; line-height: 1.48;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .composer-tab-key {
+    pointer-events: auto; cursor: pointer; user-select: none; flex-shrink: 0;
+    font-family: var(--sans); font-style: normal; font-size: 10.8px; font-weight: 600;
+    color: #aeb0ba; background: #222329;
+    border: 1px solid #43454f; border-bottom-width: 1.5px;
+    border-radius: 5px; padding: 1px 7px; line-height: 1.35;
+    transition: background 0.12s, color 0.12s, border-color 0.12s;
+  }
+  .composer-tab-key:hover {
+    background: #2c2e36; color: #eceef5; border-color: #636675;
+  }
+  .composer-ptr-tray {
+    display: none; align-items: center; gap: 7px; flex-wrap: wrap;
+    padding: 4px 8px; border-radius: 8px;
+    background: #121316; border: 1px solid #2a2c34;
+  }
+  .composer-ptr-tray.open { display: flex; }
+  .composer-ptr-input {
+    flex: 1; min-width: 170px; background: transparent; border: none; outline: none;
+    color: #d6d9e2; font-family: var(--mono); font-size: 11.3px; padding: 2px 4px;
+  }
+  .composer-status-strip {
+    display: none; align-items: center; justify-content: space-between; gap: 8px;
+    font-family: var(--mono); font-size: 10.8px; color: #9fa3b0;
+    padding: 0 2px;
+  }
+  .composer-status-strip.has-hint { display: flex; }
+  .composer-toolbar {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 8px; flex-wrap: wrap; min-height: 30px;
+  }
+  .composer-tools-left, .composer-tools-right {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  }
+  .composer-tools-right { margin-left: auto; }
+  .composer-icon-btn {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 27px; height: 27px; padding: 0; border-radius: 7px;
+    background: transparent; border: 1px solid transparent;
+    color: #9e9fa9; cursor: pointer; position: relative;
+    transition: background 0.12s, color 0.12s, border-color 0.12s;
+  }
+  .composer-icon-btn:hover {
+    background: #23242b; color: #ececf1;
+  }
+  .composer-icon-btn.is-active {
+    color: #d8d9e2; background: transparent; border-color: transparent;
+  }
+  .composer-icon-btn.is-active:hover {
+    background: #23242b; color: #ffffff;
+  }
+  .composer-icon-btn.is-recording {
+    background: rgba(235, 97, 97, 0.18); color: #f28686; border-color: rgba(235, 97, 97, 0.45);
+    animation: pulseNode 1.1s ease-in-out infinite;
+  }
+  .composer-ptr-dot {
+    display: none; position: absolute; top: 4px; right: 4px;
+    width: 5px; height: 5px; border-radius: 50%; background: #e09575;
+  }
+  .composer-icon-btn.has-ptr .composer-ptr-dot { display: block; }
+  .composer-ring-wrap {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 22px; height: 22px; cursor: default; flex-shrink: 0;
+  }
+  @keyframes spinSlow { to { transform: rotate(360deg); } }
+  .composer-ring-spin { animation: spinSlow 2.4s linear infinite; transform-origin: 50% 50%; }
+  .composer-agent-pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 3px 7px; border-radius: 7px;
+    color: #b4b6c1; font-family: var(--sans); font-size: 12.4px; font-weight: 500;
+    cursor: pointer; transition: background 0.12s, color 0.12s;
+  }
+  .composer-agent-pill:hover { background: #22232a; color: #ededf2; }
+  .composer-agent-dot {
+    width: 6.5px; height: 6.5px; border-radius: 50%; background: #6f727d; flex-shrink: 0;
+  }
+  .composer-agent-dot.is-live { background: #68b46e; box-shadow: 0 0 5px rgba(104, 180, 110, 0.55); }
+  .composer-model-pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 3px 7px; border-radius: 7px; background: transparent; border: none;
+    font-family: var(--sans); font-size: 12.5px; cursor: pointer;
+    transition: background 0.12s;
+  }
+  .composer-model-pill:hover { background: #22232a; }
+  .composer-model-name { color: #d8d9e0; font-weight: 600; }
+  .composer-model-effort { color: #848692; font-weight: 400; }
+  .composer-quick-actions {
+    display: inline-flex; align-items: center; gap: 3px;
+    padding-left: 3px; border-left: 1px solid #292a31;
+  }
+  .composer-quick-actions.collapsed-actions { display: none; }
+  .composer-ghost-pill {
+    display: inline-flex; align-items: center; gap: 4px;
+    height: 24px; padding: 0 7px; border-radius: 6px;
+    background: transparent; border: 1px solid transparent;
+    font-family: var(--sans); font-size: 11.4px; font-weight: 500;
+    color: #989aa6; cursor: pointer; white-space: nowrap;
+    transition: background 0.12s, color 0.12s, border-color 0.12s;
+  }
+  .composer-ghost-pill:hover { background: #23242c; color: #eceef4; border-color: #353742; }
+  .composer-ghost-pill.pill-ctx:hover { color: #e2c4e4; border-color: rgba(180, 142, 173, 0.40); }
+  .composer-ghost-pill.pill-status:hover { color: #9ee3f7; border-color: rgba(91, 192, 222, 0.40); }
+  .composer-ghost-pill.pill-steer:hover { color: #f0ca86; border-color: rgba(224, 175, 104, 0.42); }
+  .composer-time-chip {
+    display: inline-flex; align-items: center; gap: 4px;
+    color: #9294a0; font-family: var(--sans); font-size: 12px;
+    padding: 2px 5px; user-select: none; white-space: nowrap;
+  }
+  .composer-mode-pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    height: 27px; padding: 0 8px; border-radius: 7px;
+    background: transparent; border: none; cursor: pointer; white-space: nowrap;
+    color: #c2c4cf; font-family: var(--sans); font-size: 12.4px; font-weight: 500;
+    transition: background 0.12s, color 0.12s;
+  }
+  .composer-mode-pill:hover { background: #23242b; color: #f0f0f5; }
+  .composer-send-sq {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 31px; height: 31px; padding: 0; border-radius: 9px;
+    background: #3a261f; border: 1px solid rgba(208, 125, 95, 0.25);
+    color: #c8876f; cursor: pointer; flex-shrink: 0;
+    transition: background 0.14s, color 0.14s, transform 0.1s, border-color 0.14s;
+  }
+  .composer-send-sq.has-text {
+    background: #c96a4b; border-color: #dd7f60; color: #ffffff;
+  }
+  .composer-send-sq:hover:not(:disabled) {
+    background: #d67454; border-color: #e68c6e; color: #ffffff;
+  }
+  .composer-send-sq:disabled { opacity: 0.48; cursor: default; }
+  .composer-stop-sq {
+    display: none; align-items: center; justify-content: center;
+    width: 31px; height: 31px; padding: 0; border-radius: 9px;
+    background: rgba(214, 79, 79, 0.20); border: 1px solid rgba(238, 104, 104, 0.52);
+    color: #f48c8c; cursor: pointer; flex-shrink: 0;
+    transition: background 0.12s, color 0.12s, border-color 0.12s;
+  }
+  .composer-stop-sq.is-running {
+    display: inline-flex;
+  }
+  .composer-stop-sq:hover:not(:disabled) {
+    background: rgba(224, 82, 82, 0.32); border-color: #ef7676; color: #fff;
+  }
   .badge-user {
     background: rgba(224, 175, 104, 0.14); color: #e6bd7f; border-color: rgba(224, 175, 104, 0.34); font-weight: 600;
   }
@@ -997,6 +1188,10 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
               <input id="cmpTo" class="input-sm" placeholder="@peer or @all" value="@all" style="width:115px" required />
               <select id="cmpKind" class="select-sm">
                 <option value="DISPATCH">DISPATCH</option>
+                <option value="CONTEXT">CONTEXT</option>
+                <option value="STATUS_REQ">STATUS_REQ</option>
+                <option value="STATUS_REPLY">STATUS_REPLY</option>
+                <option value="INTERRUPT">INTERRUPT</option>
                 <option value="HANDOFF">HANDOFF</option>
                 <option value="CONTRACT">CONTRACT</option>
                 <option value="VERDICT">VERDICT</option>
@@ -1040,34 +1235,144 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
         <div class="dock-body" id="smBody"></div>
         <form class="transcript-prompt-bar" id="smPromptBar" onsubmit="submitTranscriptPrompt(event)">
-          <div class="prompt-meta-row">
-            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-              <span class="badge badge-user">&#9000; USER INPUT</span>
-              <span>&rarr;</span>
-              <strong id="smPromptTargetLbl" style="color:var(--fg-bright)">@agent</strong>
-              <span id="smPromptStatusHint" style="color:var(--fg-muted)"></span>
+          <div class="composer-shell" id="smComposerShell">
+            <!-- Top seamless text area + ghost suggestion + Tab keycap -->
+            <div class="composer-editor-wrap" onclick="focusComposerInput(event)">
+              <textarea id="smPromptInput" class="prompt-textarea" rows="1"
+                        placeholder=""
+                        onkeydown="onTranscriptPromptKeydown(event)"
+                        oninput="onTranscriptPromptInput(this)"></textarea>
+              <div class="composer-ghost-overlay" id="smGhostOverlay">
+                <span class="composer-ghost-text" id="smGhostText">Summarize current progress and next concrete step</span>
+                <kbd class="composer-tab-key" id="smGhostTabBtn" onclick="acceptPromptGhostSuggestion(event)" title="Press Tab (or click) to insert suggestion">Tab</kbd>
+              </div>
             </div>
-            <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
-              <input id="smPromptPtr" class="input-sm" placeholder="Optional PTR: file.py#L1-40" style="width:185px;padding:2px 6px;font-size:11px;font-family:var(--mono)" title="Optional comma-separated file#L1-40 pointer(s) to include" />
-              <select id="smPromptMode" class="select-sm" style="padding:2px 6px;font-size:11px" onchange="syncTranscriptPromptControls()" title="How to deliver prompt to this agent">
+
+            <!-- Collapsible + PTR & advanced delivery/policy tray -->
+            <div class="composer-ptr-tray" id="smPtrTray">
+              <span style="font-family:var(--mono);font-size:10.5px;color:#d69072;font-weight:600">PTR</span>
+              <input id="smPromptPtr" class="composer-ptr-input" placeholder="Attach file#L1-40 pointer(s), comma-separated..." oninput="onPromptPtrInput()" title="Optional comma-separated file#L1-40 pointer(s) to include" />
+              <select id="smPromptMode" class="select-sm" style="padding:2px 6px;font-size:11px" onchange="syncTranscriptPromptControls()" title="Delivery mode">
                 <option value="auto" id="smPromptAutoOpt">Auto</option>
-                <option value="cli">Run CLI Turn (--resume)</option>
-                <option value="inbox">Live Inbox (Hook)</option>
+                <option value="inbox">Live Hook</option>
+                <option value="cli">CLI Turn</option>
               </select>
-              <select id="smPromptPerm" class="select-sm" style="padding:2px 6px;font-size:11px" title="Permission policy when running CLI turn">
+              <select id="smPromptPerm" class="select-sm" style="padding:2px 6px;font-size:11px" onchange="syncTranscriptPromptControls()" title="CLI permission policy">
                 <option value="default">Policy: Default</option>
                 <option value="readonly">Read-only</option>
                 <option value="commands">Allow Cmds</option>
                 <option value="full">Full (Edits+Cmds)</option>
               </select>
+              <button type="button" class="btn btn-xs" onclick="toggleComposerPtrTray(false)" title="Close tray">&times;</button>
             </div>
-          </div>
-          <div class="prompt-input-row">
-            <textarea id="smPromptInput" class="prompt-textarea" rows="1"
-                      placeholder="Send message to agent... (Enter to send, Shift+Enter for new line)"
-                      onkeydown="onTranscriptPromptKeydown(event)"
-                      oninput="autoGrowPromptTextarea(this)"></textarea>
-            <button type="submit" id="smPromptSendBtn" class="btn btn-primary" style="height:30px;padding:0 12px;font-weight:600;white-space:nowrap">Send &#9166;</button>
+
+            <!-- Subtle status / feedback toast line when active -->
+            <div class="composer-status-strip" id="smStatusStrip">
+              <span id="smPromptStatusHint"></span>
+            </div>
+
+            <!-- Bottom unified toolbar matching reference image -->
+            <div class="composer-toolbar">
+              <div class="composer-tools-left">
+                <!-- 1. [ + ] Attach File Pointer / Context -->
+                <button type="button" class="composer-icon-btn" id="smAttachPtrBtn" onclick="toggleComposerPtrTray()" title="Attach file#L1-40 pointer(s) (+)">
+                  <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+                    <line x1="8" y1="3" x2="8" y2="13"></line>
+                    <line x1="3" y1="8" x2="13" y2="8"></line>
+                  </svg>
+                  <span class="composer-ptr-dot"></span>
+                </button>
+
+                <!-- 2. [ [/] ] Slash / Mid-Turn Actions Toggle -->
+                <button type="button" class="composer-icon-btn is-active" id="smSlashMenuBtn" onclick="toggleComposerQuickActions()" title="Toggle mid-turn quick actions (+ Context, ? Status, Steer)">
+                  <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round">
+                    <rect x="2.2" y="2.2" width="11.6" height="11.6" rx="3.2"></rect>
+                    <line x1="9.6" y1="4.8" x2="6.4" y2="11.2"></line>
+                  </svg>
+                </button>
+
+                <!-- 3. Circular Context / Cache Ring Gauge -->
+                <span class="composer-ring-wrap" id="smCtxRingWrap" title="Session token load &amp; prompt cache hit %">
+                  <svg id="smCtxRingSvg" width="18" height="18" viewBox="0 0 20 20" fill="none">
+                    <circle cx="10" cy="10" r="7.2" stroke="#2d2e36" stroke-width="2.1"></circle>
+                    <circle id="smCtxRingArc" cx="10" cy="10" r="7.2" stroke="#d47b5a" stroke-width="2.1"
+                            stroke-linecap="round" stroke-dasharray="31 45.2" transform="rotate(-90 10 10)"></circle>
+                  </svg>
+                </span>
+
+                <!-- 4. ● @agent Target Pill -->
+                <span class="composer-agent-pill" id="smAgentPill" onclick="if(CURRENT_SESSION_TARGET&&CURRENT_SESSION_TARGET.peerId)setFocusPeer(CURRENT_SESSION_TARGET.peerId)" title="Target agent handle (click to toggle graph/board focus)">
+                  <span class="composer-agent-dot" id="smAgentLiveDot"></span>
+                  <span id="smPromptTargetLbl">@agent</span>
+                </span>
+
+                <!-- 5. Model + Effort Inline Label -->
+                <button type="button" class="composer-model-pill" id="smModelEffortBtn" onclick="openDefaultsModal()" title="Active agent model &amp; reasoning effort (click to configure spawn defaults)">
+                  <span class="composer-model-name" id="smComposerModelName">Model</span>
+                  <span class="composer-model-effort" id="smComposerModelEffort">High</span>
+                </button>
+
+                <!-- Sleek Mid-Turn Quick Action Ghost Pills (+ Context, ? Status, Steer) -->
+                <div class="composer-quick-actions" id="smQuickActionsWrap">
+                  <button type="button" id="smAddContextBtn" class="composer-ghost-pill pill-ctx" onclick="addContextFromTranscript()" title="Add supplementary context or PTR to previous message / active task without interrupting tools">+ Context</button>
+                  <button type="button" id="smAskStatusBtn" class="composer-ghost-pill pill-status" onclick="askAgentStatusFromTranscript()" title="Instant live telemetry snapshot + mid-turn STATUS_REQ (non-disruptive)">? Status</button>
+                  <button type="button" id="smSteerBtn" class="composer-ghost-pill pill-steer" onclick="interruptAgentFromTranscript('steer')" title="Mid-turn Steer Interrupt: cancel in-flight tool &amp; pivot agent to instructions in box">&#9889; Steer</button>
+                </div>
+              </div>
+
+              <div class="composer-tools-right">
+                <!-- 1. Clock + Elapsed / Quiet Time -->
+                <span class="composer-time-chip" id="smElapsedChip" title="Time since last session activity">
+                  <svg width="13.5" height="13.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round">
+                    <circle cx="8" cy="8" r="5.8"></circle>
+                    <polyline points="8,4.7 8,8.1 10.4,9.6"></polyline>
+                  </svg>
+                  <span id="smElapsedLbl">now</span>
+                </span>
+
+                <!-- 2. Voice Dictation Mic -->
+                <button type="button" class="composer-icon-btn" id="smVoiceMicBtn" onclick="toggleComposerVoiceDictation()" title="Voice dictation into prompt (Web Speech)">
+                  <svg width="14.5" height="14.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round">
+                    <rect x="5.6" y="2.1" width="4.8" height="7.4" rx="2.4"></rect>
+                    <path d="M3.5 7.6a4.5 4.5 0 0 0 9 0"></path>
+                    <line x1="8" y1="12.2" x2="8" y2="14.2"></line>
+                  </svg>
+                </button>
+
+                <!-- 3. Waveform Live Activity Pulse / Instant Status -->
+                <button type="button" class="composer-icon-btn" id="smWaveformBtn" onclick="askAgentStatusFromTranscript()" title="Check live agent pulse &amp; mid-turn status">
+                  <svg width="14.5" height="14.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+                    <line x1="2.8" y1="6.8" x2="2.8" y2="9.2"></line>
+                    <line x1="5.4" y1="4.2" x2="5.4" y2="11.8"></line>
+                    <line x1="8.0" y1="2.5" x2="8.0" y2="13.5"></line>
+                    <line x1="10.6" y1="4.8" x2="10.6" y2="11.2"></line>
+                    <line x1="13.2" y1="6.5" x2="13.2" y2="9.5"></line>
+                  </svg>
+                </button>
+
+                <!-- 4. (A) Auto Mode Pill (clean single-line pill matching reference image; click to cycle mode) -->
+                <button type="button" class="composer-mode-pill" id="smModeCycleBtn" onclick="cycleComposerDeliveryMode()" title="Delivery mode (click to cycle Auto / Live Hook / CLI · Full, or click + for full options)">
+                  <svg width="14.5" height="14.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35">
+                    <circle cx="8" cy="8" r="6"></circle>
+                    <path d="M5.7 10.8L8 4.8l2.3 6M6.4 9.1h3.2" stroke-linecap="round" stroke-linejoin="round"></path>
+                  </svg>
+                  <span id="smComposerModeLbl">Auto</span>
+                </button>
+
+                <!-- 5. Stop (■) & Send (↑) Rounded-Square Action Buttons -->
+                <button type="button" id="smAbortBtn" class="composer-stop-sq" onclick="interruptAgentFromTranscript('abort')" title="Immediate Stop / Abort Interrupt (■)">
+                  <svg width="11" height="11" viewBox="0 0 12 12" fill="currentColor">
+                    <rect x="2" y="2" width="8" height="8" rx="1.4"></rect>
+                  </svg>
+                </button>
+                <button type="submit" id="smPromptSendBtn" class="composer-send-sq" title="Send message (Enter)">
+                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+                    <line x1="8" y1="12.8" x2="8" y2="3.4"></line>
+                    <polyline points="4.1,7.1 8,3.2 11.9,7.1"></polyline>
+                  </svg>
+                </button>
+              </div>
+            </div>
           </div>
         </form>
       </section>
@@ -2647,6 +2952,10 @@ function renderPeerCardHtml(p, workers, activities, opts) {
     : '';
 
   const isRunning = p.status === 'running' || act.worker_status === 'running';
+  const isLiveWin = !p.is_delegated_worker && (act.window_kind === 'live_window' || p.transport === 'live-hook');
+  const liveWinBadge = isLiveWin
+    ? `<span class="badge badge-live-win" title="Auto-connected live interactive window (mid-turn status &amp; interrupt hooks active)">LIVE</span>`
+    : '';
   const liveAction = (act.current_action && act.current_action !== 'idle' && act.current_action !== 'waiting / idle')
     ? act.current_action
     : '';
@@ -2677,12 +2986,15 @@ function renderPeerCardHtml(p, workers, activities, opts) {
             : `<span style="color:var(--fg-muted);font-family:var(--mono);font-size:10.5px" title="Delegated worker">&#8644;</span>`}
           <span class="card-title">@${esc(p.peer_id)}</span>
           <span class="vendor-dot" style="background:${vCol}" title="${esc(vTitle)}"></span>
+          ${liveWinBadge}
           ${relInline}
         </div>
         <div style="display:flex;gap:4px;align-items:center;flex-shrink:0">
           ${unreadBadge}
           ${(isRootHeader && isTreeFolded && foldedSummary) ? `<span class="badge badge-count">${esc(foldedSummary)}</span>` : ''}
           <span class="card-actions ${FOCUS_PEER === p.peer_id ? 'force-vis' : ''}">
+            <button class="btn btn-xs btn-status-ask" title="Ask mid-turn status of @${esc(p.peer_id)}"
+                    onclick="event.stopPropagation();quickAskPeerStatus('${esc(p.peer_id)}')">? Status</button>
             <button class="btn btn-xs btn-accent-soft" title="Delegate task from/to @${esc(p.peer_id)}"
                     onclick="event.stopPropagation();openDelegateForPeer('${esc(p.peer_id)}','${esc(p.vendor)}','${esc(p.session_id||'')}','${esc(p.cwd||'')}',${Boolean(p.is_delegated_worker)},'${esc(p.parent_peer||'')}')">Delegate</button>
             <button class="btn btn-xs" title="Filter focus on @${esc(p.peer_id)}"
@@ -3159,7 +3471,7 @@ function renderFlowchartAndSequence(data) {
       const allPtrList = Array.from(ptrSet);
       const primaryPtr = (m.ptr && m.ptr !== '-') ? String(m.ptr).split(',')[0].trim() : (allPtrList[0] || '');
       const eKey = `msg:${m.msg_id}:${toId}`;
-      const isUserReturn = (toId === 'user' && ['RESPONSE', 'ANSWER', 'VERDICT', 'DONE'].includes(m.kind));
+      const isUserReturn = (toId === 'user' && ['RESPONSE', 'ANSWER', 'VERDICT', 'DONE', 'STATUS_REPLY'].includes(m.kind));
       allRawCommEdges.push({
         key: eKey,
         msg_id: m.msg_id || 0,
@@ -3244,7 +3556,8 @@ function renderFlowchartAndSequence(data) {
   allRawCommEdges.sort((a, b) => (a.ts - b.ts) || ((a.msg_id || 0) - (b.msg_id || 0)));
 
   const kindColors = {
-    DISPATCH: '#6292d9', PROMPT: '#e0af68', VERDICT: '#54a362', DONE: '#54a362', RESPONSE: '#54a362',
+    DISPATCH: '#6292d9', PROMPT: '#e0af68', CONTEXT: '#b48ead', STATUS_REQ: '#5bc0de', STATUS_REPLY: '#54a362', INTERRUPT: '#f07178',
+    VERDICT: '#54a362', DONE: '#54a362', RESPONSE: '#54a362',
     CONTRACT: '#7d8697', HANDOFF: '#7d8697', SUBAGENT: '#7d8697',
     NEEDS_USER: '#dd953e', QUESTION: '#dd953e', NEED_DATA: '#dd953e',
     ANSWER: '#54a362', BLOCKED: '#eb6161', ERROR: '#eb6161'
@@ -4273,7 +4586,7 @@ function renderSequenceDiagram(data) {
       tokens: m.est_tokens || 0,
       ptr: m.ptr || '',
       ws: selectedTree.workspace || '',
-      is_return: ['VERDICT', 'DONE', 'ANSWER', 'RESPONSE'].includes(m.kind)
+      is_return: ['VERDICT', 'DONE', 'ANSWER', 'RESPONSE', 'STATUS_REPLY'].includes(m.kind)
     });
   });
 
@@ -4499,7 +4812,8 @@ function renderSequenceDiagram(data) {
   });
 
   const kindColors = {
-    DISPATCH: '#6292d9', PROMPT: '#e0af68', VERDICT: '#54a362', DONE: '#54a362', RESPONSE: '#54a362',
+    DISPATCH: '#6292d9', PROMPT: '#e0af68', CONTEXT: '#b48ead', STATUS_REQ: '#5bc0de', STATUS_REPLY: '#54a362', INTERRUPT: '#f07178',
+    VERDICT: '#54a362', DONE: '#54a362', RESPONSE: '#54a362',
     CONTRACT: '#7d8697', HANDOFF: '#7d8697',
     NEEDS_USER: '#dd953e', QUESTION: '#dd953e', NEED_DATA: '#dd953e',
     ANSWER: '#54a362', BLOCKED: '#eb6161', ERROR: '#eb6161'
@@ -6387,6 +6701,220 @@ function resolveSessionTargetMeta(sessionId, vendor, pid, workerId, label, expli
   };
 }
 
+let COMPOSER_PTR_OPEN = false;
+let COMPOSER_QUICK_ACTIONS_OPEN = true;
+let CURRENT_PROMPT_GHOST = 'Summarize current progress and next concrete step';
+let COMPOSER_VOICE_REC = null;
+
+function formatComposerModelAndEffort(rawModel, vendor) {
+  const m = String(rawModel || '').trim();
+  if (!m) {
+    const vLow = String(vendor || '').toLowerCase();
+    if (vLow.includes('claude')) return {name: 'Opus 5.5', effort: 'High'};
+    if (vLow.includes('agy') || vLow.includes('antigravity')) return {name: 'Gemini 4', effort: 'High'};
+    return {name: 'Auto', effort: 'Default'};
+  }
+  let effort = '';
+  let base = m;
+  const parenMatch = base.match(/^(.*?)\s*\((low|medium|high|xhigh|extra\s*high|max)\)\s*$/i);
+  if (parenMatch) {
+    base = parenMatch[1].trim();
+    effort = parenMatch[2].trim();
+  } else {
+    const suffixMatch = base.match(/^(.*?)-(low|medium|high|xhigh|max)$/i);
+    if (suffixMatch) {
+      base = suffixMatch[1].trim();
+      effort = suffixMatch[2].trim();
+    }
+  }
+  const effMap = {low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max'};
+  const effPretty = effMap[effort.toLowerCase()] || (effort ? effort : 'High');
+
+  let pretty = base
+    .replace(/^claude-/i, '')
+    .replace(/^gemini-4-/i, 'Gemini 4 ')
+    .replace(/^gemini-/i, 'Gemini ')
+    .replace(/-tiered$/i, '');
+  if (/^opus-5-5$/i.test(pretty) || /^opus$/i.test(pretty)) pretty = 'Opus 5.5';
+  else if (/^sonnet-5-5$/i.test(pretty) || /^sonnet$/i.test(pretty)) pretty = 'Sonnet 5.5';
+  else if (/^fable-5-2$/i.test(pretty)) pretty = 'Fable 5.2';
+  else if (/^haiku$/i.test(pretty)) pretty = 'Haiku';
+  else {
+    pretty = pretty.replace(/-/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+  }
+  return {name: pretty.slice(0, 22), effort: effPretty};
+}
+
+function formatCompactDuration(seconds) {
+  const s = Math.max(0, Math.round(Number(seconds) || 0));
+  if (s < 5) return 'now';
+  if (s < 60) return s + 's';
+  if (s < 3600) return Math.floor(s / 60) + 'm';
+  if (s < 86400) return Math.floor(s / 3600) + 'h';
+  return Math.floor(s / 86400) + 'd';
+}
+
+function computePromptGhostSuggestion(target, detail) {
+  const handle = (target && target.peerId) || 'agent';
+  const d = detail || {};
+  const finalTxt = String(d.final_response || '').trim();
+  if (target && target.isRunning) {
+    return 'Report current progress, active file, and any blockers';
+  }
+  if (finalTxt) {
+    if (/would you like me to commit|commit and push/i.test(finalTxt)) {
+      return 'Yes, run tests, commit, and push to origin/main';
+    }
+    if (/blocked|permission|denied|error/i.test(finalTxt)) {
+      return 'Retry with updated command permissions and report the verdict';
+    }
+    const lines = finalTxt.split('\n').map(x => x.trim()).filter(Boolean);
+    const lastQ = lines.slice(-3).find(ln => ln.endsWith('?') && ln.length <= 95);
+    if (lastQ) {
+      return 'Yes, proceed with the recommended option and verify tests';
+    }
+  }
+  if (STATE && target && target.peerId) {
+    const peerTask = (STATE.tasks || []).find(t => t.assignee_peer === target.peerId || t.creator_peer === target.peerId);
+    if (peerTask && peerTask.status === 'running') {
+      return `Share a 1-line status update on ${peerTask.task_id}`;
+    }
+    if (peerTask && peerTask.title) {
+      return `Verify edge cases and summarize findings for ${peerTask.task_id}`;
+    }
+  }
+  return `Summarize current progress and next concrete step for @${handle}`;
+}
+
+function focusComposerInput(ev) {
+  if (ev && ev.target && ev.target.id === 'smGhostTabBtn') return;
+  const inp = document.getElementById('smPromptInput');
+  if (inp && typeof inp.focus === 'function') inp.focus();
+}
+
+function syncComposerGhostAndSendState() {
+  const inp = document.getElementById('smPromptInput');
+  const ptrInp = document.getElementById('smPromptPtr');
+  const ghostEl = document.getElementById('smGhostOverlay');
+  const ghostTxtEl = document.getElementById('smGhostText');
+  const sendBtn = document.getElementById('smPromptSendBtn');
+  const attachBtn = document.getElementById('smAttachPtrBtn');
+  const hasVal = Boolean(inp && String(inp.value || '').length > 0);
+  const hasTrim = Boolean(inp && String(inp.value || '').trim().length > 0);
+  const hasPtr = Boolean(ptrInp && String(ptrInp.value || '').trim().length > 0);
+
+  if (ghostTxtEl) ghostTxtEl.textContent = CURRENT_PROMPT_GHOST;
+  if (ghostEl) ghostEl.classList.toggle('hidden-ghost', hasVal);
+  if (sendBtn) sendBtn.classList.toggle('has-text', hasTrim);
+  if (attachBtn) attachBtn.classList.toggle('has-ptr', hasPtr);
+}
+
+function acceptPromptGhostSuggestion(ev) {
+  if (ev) {
+    if (typeof ev.preventDefault === 'function') ev.preventDefault();
+    if (typeof ev.stopPropagation === 'function') ev.stopPropagation();
+  }
+  const inp = document.getElementById('smPromptInput');
+  if (!inp || !CURRENT_PROMPT_GHOST) return;
+  inp.value = CURRENT_PROMPT_GHOST;
+  autoGrowPromptTextarea(inp);
+  syncComposerGhostAndSendState();
+  if (typeof inp.focus === 'function') inp.focus();
+  if (typeof inp.setSelectionRange === 'function') {
+    const len = inp.value.length;
+    inp.setSelectionRange(len, len);
+  }
+}
+
+function toggleComposerPtrTray(forceState) {
+  COMPOSER_PTR_OPEN = (typeof forceState === 'boolean') ? forceState : !COMPOSER_PTR_OPEN;
+  const tray = document.getElementById('smPtrTray');
+  const btn = document.getElementById('smAttachPtrBtn');
+  if (tray) tray.classList.toggle('open', COMPOSER_PTR_OPEN);
+  if (btn) btn.classList.toggle('is-active', COMPOSER_PTR_OPEN);
+  if (COMPOSER_PTR_OPEN) {
+    const ptrInp = document.getElementById('smPromptPtr');
+    if (ptrInp && typeof ptrInp.focus === 'function') ptrInp.focus();
+  }
+}
+
+function onPromptPtrInput() {
+  syncComposerGhostAndSendState();
+}
+
+function toggleComposerQuickActions() {
+  COMPOSER_QUICK_ACTIONS_OPEN = !COMPOSER_QUICK_ACTIONS_OPEN;
+  const wrap = document.getElementById('smQuickActionsWrap');
+  const btn = document.getElementById('smSlashMenuBtn');
+  if (wrap) wrap.classList.toggle('collapsed-actions', !COMPOSER_QUICK_ACTIONS_OPEN);
+  if (btn) btn.classList.toggle('is-active', COMPOSER_QUICK_ACTIONS_OPEN);
+}
+
+function toggleComposerVoiceDictation() {
+  const micBtn = document.getElementById('smVoiceMicBtn');
+  const SpeechCls = (typeof window !== 'undefined') && (window.SpeechRecognition || window.webkitSpeechRecognition);
+  if (!SpeechCls) {
+    PROMPT_FEEDBACK_MSG = 'Voice dictation is not supported in this browser view';
+    syncTranscriptPromptBar();
+    return;
+  }
+  if (COMPOSER_VOICE_REC) {
+    try { COMPOSER_VOICE_REC.stop(); } catch (e) {}
+    COMPOSER_VOICE_REC = null;
+    if (micBtn) micBtn.classList.remove('is-recording');
+    return;
+  }
+  try {
+    const rec = new SpeechCls();
+    rec.continuous = false;
+    rec.interimResults = false;
+    rec.onresult = (event) => {
+      const transcript = Array.from(event.results || []).map(r => (r[0] && r[0].transcript) || '').join(' ').trim();
+      const inp = document.getElementById('smPromptInput');
+      if (inp && transcript) {
+        inp.value = inp.value ? (inp.value.trimEnd() + ' ' + transcript) : transcript;
+        autoGrowPromptTextarea(inp);
+        syncComposerGhostAndSendState();
+      }
+    };
+    rec.onend = () => {
+      COMPOSER_VOICE_REC = null;
+      if (micBtn) micBtn.classList.remove('is-recording');
+    };
+    rec.onerror = () => {
+      COMPOSER_VOICE_REC = null;
+      if (micBtn) micBtn.classList.remove('is-recording');
+    };
+    COMPOSER_VOICE_REC = rec;
+    if (micBtn) micBtn.classList.add('is-recording');
+    rec.start();
+  } catch (err) {
+    COMPOSER_VOICE_REC = null;
+    if (micBtn) micBtn.classList.remove('is-recording');
+  }
+}
+
+function cycleComposerDeliveryMode() {
+  const modeSel = document.getElementById('smPromptMode');
+  const permSel = document.getElementById('smPromptPerm');
+  if (!modeSel || !permSel) return;
+  const cur = `${modeSel.value}:${permSel.value}`;
+  if (cur.startsWith('auto:')) {
+    modeSel.value = 'inbox';
+    permSel.value = 'default';
+  } else if (cur.startsWith('inbox:')) {
+    modeSel.value = 'cli';
+    permSel.value = 'default';
+  } else if (cur === 'cli:default') {
+    modeSel.value = 'cli';
+    permSel.value = 'full';
+  } else {
+    modeSel.value = 'auto';
+    permSel.value = 'default';
+  }
+  syncTranscriptPromptControls();
+}
+
 function syncTranscriptPromptControls() {
   const modeSel = document.getElementById('smPromptMode');
   const permSel = document.getElementById('smPromptPerm');
@@ -6394,6 +6922,15 @@ function syncTranscriptPromptControls() {
   const rec = (CURRENT_SESSION_TARGET && CURRENT_SESSION_TARGET.recommendedDelivery) || 'cli';
   const effMode = modeSel.value === 'auto' ? rec : modeSel.value;
   permSel.style.display = effMode === 'inbox' ? 'none' : 'inline-block';
+  const modeLbl = document.getElementById('smComposerModeLbl');
+  if (modeLbl) {
+    if (modeSel.value === 'auto') modeLbl.textContent = 'Auto';
+    else if (modeSel.value === 'inbox') modeLbl.textContent = 'Live';
+    else if (permSel.value === 'full') modeLbl.textContent = 'CLI · Full';
+    else if (permSel.value === 'readonly') modeLbl.textContent = 'CLI · RO';
+    else if (permSel.value === 'commands') modeLbl.textContent = 'CLI · Cmds';
+    else modeLbl.textContent = 'CLI';
+  }
 }
 
 function syncTranscriptPromptBar() {
@@ -6417,43 +6954,114 @@ function syncTranscriptPromptBar() {
   const tgtLbl = document.getElementById('smPromptTargetLbl');
   if (tgtLbl) tgtLbl.textContent = `@${dispHandle}`;
 
+  const det = CURRENT_MODAL_DETAIL || {};
+  const peerRec = (STATE && (STATE.peers || []).find(p => p.peer_id === dispHandle)) || {};
+  const actRec = (STATE && STATE.agent_activities && STATE.agent_activities[dispHandle]) || {};
+  const isLiveOrRunning = Boolean(target.isRunning || peerRec.status === 'running' || peerRec.status === 'active');
+
+  const liveDot = document.getElementById('smAgentLiveDot');
+  if (liveDot) liveDot.classList.toggle('is-live', isLiveOrRunning);
+
+  // Model + Effort readout (e.g., "Opus 5.5" + "Extra high")
+  const rawModel = det.main_model || det.model || actRec.main_model || peerRec.model || '';
+  const me = formatComposerModelAndEffort(rawModel, det.vendor || target.vendor || peerRec.vendor);
+  const mNameEl = document.getElementById('smComposerModelName');
+  const mEffEl = document.getElementById('smComposerModelEffort');
+  if (mNameEl) mNameEl.textContent = me.name;
+  if (mEffEl) mEffEl.textContent = me.effort;
+
+  // Circular Context / Cache Ring Gauge
+  const totalTok = Number(det.total_tokens || det.canonical_input_tokens || actRec.total_tokens || 0);
+  const cachePct = Number(det.cache_hit_pct != null ? det.cache_hit_pct : (actRec.cache_hit_pct || 0));
+  const circ = 45.24; // 2 * pi * 7.2
+  const fillRatio = totalTok > 0
+    ? Math.min(0.94, Math.max(0.16, cachePct > 0 ? (cachePct / 100) * 0.88 : (totalTok / 200000)))
+    : 0.34;
+  const arcEl = document.getElementById('smCtxRingArc');
+  const ringSvg = document.getElementById('smCtxRingSvg');
+  const ringWrap = document.getElementById('smCtxRingWrap');
+  if (arcEl) {
+    const dashLen = Math.round(circ * fillRatio * 10) / 10;
+    arcEl.setAttribute('stroke-dasharray', `${dashLen} ${circ}`);
+  }
+  if (ringSvg) {
+    ringSvg.classList.toggle('composer-ring-spin', Boolean(PROMPT_SENDING || target.isRunning));
+  }
+  if (ringWrap) {
+    const tokStr = totalTok > 0 ? `${(totalTok / 1000).toFixed(1)}k tok` : 'ready';
+    ringWrap.setAttribute('title', `Context telemetry: ${tokStr}${cachePct ? ' · ' + cachePct + '% cache hit' : ''}`);
+  }
+
+  // Elapsed / Quiet clock chip (e.g., "51m", "4m", "12s")
+  const nowS = Date.now() / 1000;
+  let ageS = 0;
+  if (det.quiet_for_s != null) ageS = Number(det.quiet_for_s);
+  else if (det.updated_at) ageS = Math.max(0, nowS - Number(det.updated_at));
+  else if (peerRec.last_seen_at) ageS = Math.max(0, nowS - Number(peerRec.last_seen_at));
+  const elLbl = document.getElementById('smElapsedLbl');
+  if (elLbl) elLbl.textContent = formatCompactDuration(ageS);
+
   const autoOpt = document.getElementById('smPromptAutoOpt');
   if (autoOpt) {
-    autoOpt.textContent = target.recommendedDelivery === 'inbox'
-      ? 'Auto (Live Inbox)'
-      : 'Auto (CLI Turn)';
+    autoOpt.textContent = 'Auto';
+    autoOpt.setAttribute('title', target.recommendedDelivery === 'inbox' ? 'Auto (Live Hook Inbox)' : 'Auto (CLI Turn)');
   }
-  const inp = document.getElementById('smPromptInput');
-  if (inp) {
-    inp.placeholder = `Send message to @${dispHandle}... (Enter to send, Shift+Enter for new line)`;
+
+  // Contextual ghost suggestion + Tab keycap
+  CURRENT_PROMPT_GHOST = computePromptGhostSuggestion(target, det);
+  const ptrInp = document.getElementById('smPromptPtr');
+  if (ptrInp && String(ptrInp.value || '').trim() && !COMPOSER_PTR_OPEN) {
+    toggleComposerPtrTray(true);
   }
+  syncComposerGhostAndSendState();
+
+  const abortBtn = document.getElementById('smAbortBtn');
+  if (abortBtn) abortBtn.classList.toggle('is-running', Boolean(target.isRunning || peerRec.status === 'running'));
+
   const hintEl = document.getElementById('smPromptStatusHint');
+  const stripEl = document.getElementById('smStatusStrip');
+  let hintText = '';
   if (hintEl) {
     if (PROMPT_SENDING) {
-      hintEl.textContent = '· Sending prompt...';
+      hintText = 'Sending to @' + dispHandle + '...';
       hintEl.style.color = '#e6bd7f';
     } else if (target.isRunning) {
-      hintEl.textContent = '· ⏳ Agent processing prompt...';
+      hintText = '⏳ @' + dispHandle + ' is actively processing turn...';
       hintEl.style.color = '#8fc198';
     } else if (PROMPT_FEEDBACK_MSG) {
-      hintEl.textContent = `· ${PROMPT_FEEDBACK_MSG}`;
-      hintEl.style.color = 'var(--fg-muted)';
-    } else {
-      hintEl.textContent = '';
+      hintText = PROMPT_FEEDBACK_MSG;
+      hintEl.style.color = '#a8acb8';
     }
+    hintEl.textContent = hintText;
   }
-  const sendBtn = document.getElementById('smPromptSendBtn');
-  if (sendBtn) sendBtn.disabled = PROMPT_SENDING;
+  if (stripEl) stripEl.classList.toggle('has-hint', Boolean(hintText));
+
+  ['smPromptSendBtn', 'smAddContextBtn', 'smAskStatusBtn', 'smSteerBtn', 'smAbortBtn'].forEach(btnId => {
+    const b = document.getElementById(btnId);
+    if (b) b.disabled = PROMPT_SENDING;
+  });
   syncTranscriptPromptControls();
 }
 
 function autoGrowPromptTextarea(el) {
   if (!el || !el.style) return;
   el.style.height = 'auto';
-  el.style.height = Math.min(108, Math.max(30, el.scrollHeight || 30)) + 'px';
+  el.style.height = Math.min(124, Math.max(24, el.scrollHeight || 24)) + 'px';
+}
+
+function onTranscriptPromptInput(el) {
+  autoGrowPromptTextarea(el);
+  syncComposerGhostAndSendState();
 }
 
 function onTranscriptPromptKeydown(ev) {
+  if (ev.key === 'Tab' && !ev.shiftKey && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
+    const inp = document.getElementById('smPromptInput');
+    if (inp && String(inp.value || '') === '' && CURRENT_PROMPT_GHOST) {
+      acceptPromptGhostSuggestion(ev);
+      return;
+    }
+  }
   if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) {
     ev.preventDefault();
     submitTranscriptPrompt(ev);
@@ -6504,6 +7112,8 @@ async function submitTranscriptPrompt(ev) {
     inp.value = '';
     autoGrowPromptTextarea(inp);
     if (ptrInp) ptrInp.value = '';
+    toggleComposerPtrTray(false);
+    syncComposerGhostAndSendState();
     if (res.peer_id && CURRENT_SESSION_TARGET) {
       CURRENT_SESSION_TARGET.peerId = res.peer_id;
     }
@@ -6518,6 +7128,183 @@ async function submitTranscriptPrompt(ev) {
     }
   } catch (err) {
     alert('Error sending prompt: ' + err);
+  } finally {
+    PROMPT_SENDING = false;
+    syncTranscriptPromptBar();
+  }
+  await refreshState();
+  await refreshOpenSessionDetail(true);
+}
+
+let LAST_STATUS_SNAPSHOT_BY_PEER = {};
+
+async function addContextFromTranscript() {
+  if (PROMPT_SENDING || !CURRENT_SESSION_TARGET) return;
+  const target = CURRENT_SESSION_TARGET;
+  const inp = document.getElementById('smPromptInput');
+  const ptrInp = document.getElementById('smPromptPtr');
+  const rawText = inp ? String(inp.value || '').trim() : '';
+  const rawPtr = ptrInp ? String(ptrInp.value || '').trim() : '';
+
+  if (!rawText && !rawPtr) {
+    PROMPT_FEEDBACK_MSG = 'Type additional context or PTR in the box, then click + Context';
+    syncTranscriptPromptBar();
+    if (inp && typeof inp.focus === 'function') inp.focus();
+    return;
+  }
+
+  PROMPT_SENDING = true;
+  PROMPT_FEEDBACK_MSG = 'Attaching additional context to previous message...';
+  syncTranscriptPromptBar();
+  try {
+    const wakeIdle = Boolean(target.recommendedDelivery === 'cli' && !target.isRunning);
+    const r = await fetch('/api/session/add-context', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', 'X-Desk-Human-Token': BOOT.ui_secret},
+      body: JSON.stringify({
+        from_peer: 'user',
+        peer_id: target.peerId || '',
+        session_id: target.sessionId || '',
+        worker_id: target.workerId || '',
+        context: rawText,
+        ptr: rawPtr || '-',
+        wake_if_idle: wakeIdle
+      })
+    });
+    const res = await r.json();
+    if (!res.ok) {
+      alert(res.error || 'Failed to add context');
+      return;
+    }
+    if (inp) {
+      inp.value = '';
+      autoGrowPromptTextarea(inp);
+    }
+    if (ptrInp) ptrInp.value = '';
+    toggleComposerPtrTray(false);
+    syncComposerGhostAndSendState();
+    const refPart = res.prev_msg_id ? ` (amends msg #${res.prev_msg_id})` : '';
+    const taskPart = (res.task_id && res.task_id !== '-') ? ` on ${res.task_id}` : '';
+    PROMPT_FEEDBACK_MSG = `Added context${taskPart}${refPart} -> @${res.peer_id} (${res.delivery})`;
+    if (res.delivery === 'cli_followup' && CURRENT_SESSION_TARGET) {
+      CURRENT_SESSION_TARGET.isRunning = true;
+    }
+  } catch (err) {
+    alert('Error adding context: ' + err);
+  } finally {
+    PROMPT_SENDING = false;
+    syncTranscriptPromptBar();
+  }
+  await refreshState();
+  await refreshOpenSessionDetail(true);
+}
+
+async function askAgentStatusFromTranscript() {
+  if (PROMPT_SENDING || !CURRENT_SESSION_TARGET) return;
+  const target = CURRENT_SESSION_TARGET;
+  const inp = document.getElementById('smPromptInput');
+  const ptrInp = document.getElementById('smPromptPtr');
+  const customQ = inp ? String(inp.value || '').trim() : '';
+  const question = customQ || 'Report current progress, active step, and any blockers.';
+
+  PROMPT_SENDING = true;
+  PROMPT_FEEDBACK_MSG = 'Checking live status...';
+  syncTranscriptPromptBar();
+  try {
+    const r = await fetch('/api/session/ask-status', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', 'X-Desk-Human-Token': BOOT.ui_secret},
+      body: JSON.stringify({
+        from_peer: 'user',
+        peer_id: target.peerId || '',
+        session_id: target.sessionId || '',
+        worker_id: target.workerId || '',
+        question,
+        ptr: ptrInp ? (String(ptrInp.value || '').trim() || '-') : '-'
+      })
+    });
+    const res = await r.json();
+    if (!res.ok) {
+      alert(res.error || 'Failed to ask agent status');
+      return;
+    }
+    if (customQ && inp) {
+      inp.value = '';
+      autoGrowPromptTextarea(inp);
+    }
+    const snap = res.snapshot || {};
+    LAST_STATUS_SNAPSHOT_BY_PEER[res.peer_id] = {...snap, asked_at: Date.now() / 1000, question};
+    PROMPT_FEEDBACK_MSG = `Status [${snap.window_kind || 'peer'}/${snap.status || 'idle'}]: ${snap.current_action || 'idle'} · queued STATUS_REQ #${(res.message || {}).msg_id || ''}`;
+  } catch (err) {
+    alert('Error asking status: ' + err);
+  } finally {
+    PROMPT_SENDING = false;
+    syncTranscriptPromptBar();
+  }
+  await refreshState();
+  await refreshOpenSessionDetail(true);
+}
+
+async function quickAskPeerStatus(peerId) {
+  const cleanId = String(peerId || '').replace(/^@/, '').trim();
+  if (!cleanId) return;
+  const p = (STATE && (STATE.peers || []).find(x => x.peer_id === cleanId)) || {peer_id: cleanId, vendor: '', session_id: '', pid: 0};
+  const w = STATE && (STATE.workers || []).find(x => x.peer_id === cleanId);
+  await openSessionModal(p.session_id || '', p.vendor || '', p.pid || 0, w ? w.worker_id : '', '@' + cleanId, cleanId, p.cwd || '');
+  await askAgentStatusFromTranscript();
+}
+
+async function interruptAgentFromTranscript(mode) {
+  if (PROMPT_SENDING || !CURRENT_SESSION_TARGET) return;
+  const effMode = mode === 'abort' ? 'abort' : 'steer';
+  const target = CURRENT_SESSION_TARGET;
+  const inp = document.getElementById('smPromptInput');
+  const ptrInp = document.getElementById('smPromptPtr');
+  const rawText = inp ? String(inp.value || '').trim() : '';
+
+  if (effMode === 'steer' && !rawText) {
+    PROMPT_FEEDBACK_MSG = 'Type your new steer instructions in the box, then click ⚡ Steer';
+    syncTranscriptPromptBar();
+    if (inp && typeof inp.focus === 'function') inp.focus();
+    return;
+  }
+  const reason = rawText || 'Stop current turn immediately (requested from Agent Desk Transcript UI)';
+
+  PROMPT_SENDING = true;
+  PROMPT_FEEDBACK_MSG = effMode === 'abort' ? 'Sending Stop/Abort interrupt...' : 'Sending mid-turn Steer interrupt...';
+  syncTranscriptPromptBar();
+  try {
+    const r = await fetch('/api/session/interrupt', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', 'X-Desk-Human-Token': BOOT.ui_secret},
+      body: JSON.stringify({
+        from_peer: 'user',
+        peer_id: target.peerId || '',
+        session_id: target.sessionId || '',
+        worker_id: target.workerId || '',
+        mode: effMode,
+        reason,
+        ptr: ptrInp ? (String(ptrInp.value || '').trim() || '-') : '-'
+      })
+    });
+    const res = await r.json();
+    if (!res.ok) {
+      alert(res.error || 'Failed to interrupt agent');
+      return;
+    }
+    if (rawText && inp) {
+      inp.value = '';
+      autoGrowPromptTextarea(inp);
+    }
+    const stoppedCnt = (res.stopped_workers || []).length;
+    PROMPT_FEEDBACK_MSG = effMode === 'abort'
+      ? `Stopped @${res.peer_id} (${stoppedCnt ? 'killed ' + stoppedCnt + ' worker' : 'mid-turn abort hook queued'})`
+      : `Steer interrupt queued for @${res.peer_id} (${res.delivery || 'mid-turn hook'})`;
+    if (effMode === 'abort' && CURRENT_SESSION_TARGET) {
+      CURRENT_SESSION_TARGET.isRunning = false;
+    }
+  } catch (err) {
+    alert('Error interrupting agent: ' + err);
   } finally {
     PROMPT_SENDING = false;
     syncTranscriptPromptBar();
@@ -6776,10 +7563,11 @@ function renderSessionModalTab() {
     );
 
     const rowsHtml = ordered.map(c => {
-      const kindBadge = ['VERDICT', 'DONE', 'ANSWER', 'RESPONSE'].includes(c.kind) ? 'badge-green'
+      const kindBadge = ['VERDICT', 'DONE', 'ANSWER', 'RESPONSE', 'STATUS_REPLY'].includes(c.kind) ? 'badge-green'
         : (c.kind === 'PROMPT' ? 'badge-user'
-        : (['ERROR', 'BLOCKED'].includes(c.kind) ? 'badge-red'
-        : (['NEED_DATA', 'NEEDS_USER', 'QUESTION'].includes(c.kind) ? 'badge-amber' : 'badge-blue')));
+        : (c.kind === 'CONTEXT' ? 'badge-context'
+        : (['ERROR', 'BLOCKED', 'INTERRUPT'].includes(c.kind) ? 'badge-red'
+        : (['NEED_DATA', 'NEEDS_USER', 'QUESTION'].includes(c.kind) ? 'badge-amber' : 'badge-blue'))));
       const tokCls = (c.est_tokens || 0) <= 40 ? 'badge-neutral-ok' : 'badge-amber';
       const savedHtml = c.saved_tokens > 0 ? `<span class="badge badge-count">-${c.saved_tokens}t</span>` : '';
       const chkHtml = (c.check_status && c.check_status !== 'na')
@@ -6933,6 +7721,15 @@ function renderSessionModalTab() {
     const activePrompts = d.active_user_prompts || [];
     const peerHandle = d.peer_id || (CURRENT_SESSION_TARGET && CURRENT_SESSION_TARGET.peerId) || '';
     const liveAct = (peerHandle && STATE && STATE.agent_activities && STATE.agent_activities[peerHandle]) || {};
+    const snapCard = peerHandle ? LAST_STATUS_SNAPSHOT_BY_PEER[peerHandle] : null;
+    const snapBannerHtml = snapCard
+      ? `<div class="turn-row" style="border-left:2.5px solid #5bc0de;background:rgba(91,192,222,0.09);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+           <div style="font-family:var(--mono);font-size:11px;color:#a8e5f7">
+             <b>? LIVE STATUS @${esc(peerHandle)}</b> [${esc(snapCard.window_kind || 'peer')}/${esc(snapCard.status || 'idle')}] &middot; action: <b>${esc(snapCard.current_action || 'idle')}</b> &middot; ${(snapCard.total_tokens || 0).toLocaleString()} tok (${snapCard.cache_hit_pct || 0}% cache)
+           </div>
+           <span class="badge badge-other">awaiting mid-turn STATUS_REPLY</span>
+         </div>`
+      : '';
     const pendingBannerHtml = activePrompts.length
       ? `<div class="turn-row" style="border-left:2.5px solid #54a362;background:rgba(70,136,82,0.10);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
            <div style="font-family:var(--mono);font-size:11px;color:#98d4a3">
@@ -6947,8 +7744,12 @@ function renderSessionModalTab() {
           const isDeskResp = Boolean(t.via_desk && t.role === 'assistant');
           const rowCls = isDeskPrompt ? 'user user-desk' : (isDeskResp ? 'assistant assistant-desk' : esc(t.role));
           const extraBadges = [];
-          if (isDeskPrompt) extraBadges.push('<span class="badge badge-user">USER PROMPT</span>');
-          if (isDeskResp) extraBadges.push(`<span class="badge badge-green">${esc(t.kind || 'RESPONSE')}</span>`);
+          if (t.kind === 'INTERRUPT') extraBadges.push('<span class="badge badge-red">INTERRUPT</span>');
+          else if (t.kind === 'CONTEXT') extraBadges.push('<span class="badge badge-context">+ CONTEXT</span>');
+          else if (t.kind === 'STATUS_REQ') extraBadges.push('<span class="badge badge-blue">STATUS QUESTION</span>');
+          else if (isDeskPrompt) extraBadges.push('<span class="badge badge-user">USER PROMPT</span>');
+          if (t.kind === 'STATUS_REPLY') extraBadges.push('<span class="badge badge-green">STATUS REPLY</span>');
+          else if (isDeskResp) extraBadges.push(`<span class="badge badge-green">${esc(t.kind || 'RESPONSE')}</span>`);
           if (t.task_id && t.task_id !== '-') extraBadges.push(`<span class="badge badge-other">${esc(t.task_id)}</span>`);
           if (t.ptr && t.ptr !== '-') extraBadges.push(renderPtrChips(t.ptr, d.workspace || ''));
           return `
@@ -6965,6 +7766,7 @@ function renderSessionModalTab() {
 
     body.innerHTML = `
       ${transcriptErrHtml}
+      ${snapBannerHtml}
       ${pendingBannerHtml}
       <div>
         <div style="font-size:11px;font-weight:700;color:var(--agy);text-transform:uppercase;margin-bottom:5px">Final Response / Latest Verdict</div>

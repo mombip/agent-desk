@@ -788,6 +788,15 @@ def prepare_worker_spec(
         prompt_lines.append(f"Target pointers / files to inspect: {', '.join(ptrs)}")
     if extra_instructions.strip():
         prompt_lines.append(f"Focus notes: {extra_instructions.strip()}")
+    try:
+        t_meta = json.loads(task.get("meta_json") or "{}")
+    except Exception:
+        t_meta = {}
+    for ctx_item in (t_meta.get("added_context") or []):
+        if isinstance(ctx_item, dict) and ctx_item.get("text"):
+            prompt_lines.append(
+                f"Additional context (@{ctx_item.get('from_peer') or 'peer'}): {str(ctx_item['text']).strip()}"
+            )
     prompt_lines.append(
         "Tool, resilience & initiator-reporting rules:\n"
         "1. Prefer built-in file reading & search tools (read_file/view_file/grep_search or Read/Grep/Glob); for git inspection use simple `git show`, `git log`, `git diff`, or `rg`.\n"
@@ -1228,6 +1237,42 @@ def execute_worker_spec(spec_path: Path) -> int:
             encoding="utf-8",
         )
 
+    cur_workers = [x for x in store.list_workers(limit=100) if x["worker_id"] == worker_id]
+    was_interrupted = bool(cur_workers and cur_workers[0].get("status") == "interrupted")
+    if was_interrupted:
+        store.upsert_worker(
+            worker_id=worker_id,
+            task_id=task_id,
+            vendor=v_norm,
+            peer_id=peer_id,
+            session_ref=eff_session,
+            status="interrupted",
+            exit_code=rc,
+            finished_at=time.time(),
+        )
+        store.upsert_peer(
+            peer_id=peer_id,
+            vendor=peer_vendor,
+            role=peer_role,
+            transport=peer_transport,
+            session_id=keep_peer_session_id or eff_session,
+            cwd=ws,
+            model=model,
+            status="idle",
+        )
+        cur_task = store.get_task(task_id)
+        if cur_task and not cur_task.get("result_ptr"):
+            store.update_task(
+                task_id,
+                result_ptr=str(artifact_path),
+                actor_peer=peer_id,
+            )
+        try:
+            spec_path.unlink()
+        except OSError:
+            pass
+        return 0
+
     ok_run = (rc == 0) and (not had_err)
     fin_status = "done" if ok_run else ("blocked" if had_err and rc == 0 else "failed")
     if ok_run:
@@ -1303,29 +1348,66 @@ def execute_worker_spec(spec_path: Path) -> int:
     return 0 if rc == 0 else 1
 
 
-def stop_worker(store: DeskStore, worker_id: str) -> Dict[str, Any]:
-    """Interrupt a running background worker cleanly."""
+def stop_worker(store: DeskStore, worker_id: str, reason: str = "Interrupted") -> Dict[str, Any]:
+    """Interrupt a running background worker cleanly (mark interrupted in DB first, then terminate OS process tree)."""
     workers = [w for w in store.list_workers(limit=100) if w["worker_id"] == worker_id]
     if not workers:
         raise KeyError(f"Worker {worker_id} not found")
     w = workers[0]
     pid = int(w.get("pid") or 0)
-    if pid > 0:
-        try:
-            os.killpg(pid, signal.SIGTERM)
-        except Exception:
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except Exception:
-                pass
-    return store.upsert_worker(
+
+    # Persist 'interrupted' state BEFORE killing PID so the supervisor waking from proc.wait() never races to 'failed'
+    updated_w = store.upsert_worker(
         worker_id=worker_id,
         task_id=w["task_id"],
         vendor=w["vendor"],
         peer_id=w["peer_id"],
+        session_ref=w.get("session_ref") or "",
         status="interrupted",
         finished_at=time.time(),
     )
+    if w.get("peer_id"):
+        existing_peers = [p for p in store.list_peers() if p["peer_id"] == w["peer_id"]]
+        p_vendor = existing_peers[0]["vendor"] if existing_peers else w["vendor"]
+        store.upsert_peer(peer_id=w["peer_id"], vendor=p_vendor, status="idle")
+    t = store.get_task(w["task_id"])
+    if t and t.get("status") in ("running", "queued"):
+        store.update_task(
+            w["task_id"],
+            status="blocked",
+            verdict=f"INTERRUPTED: {reason}"[:240],
+            check_status="interrupted",
+            actor_peer=w.get("peer_id") or "system",
+        )
+
+    if pid > 0:
+        if os.name == "nt":
+            killed_tree = False
+            try:
+                tk = subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(pid)],
+                    capture_output=True,
+                    timeout=3.0,
+                    **_no_window_kw(),
+                )
+                killed_tree = (tk.returncode == 0)
+            except Exception:
+                killed_tree = False
+            if not killed_tree:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except Exception:
+                    pass
+        else:
+            try:
+                os.killpg(pid, signal.SIGTERM)
+            except Exception:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except Exception:
+                    pass
+
+    return updated_w
 
 
 def main() -> int:
