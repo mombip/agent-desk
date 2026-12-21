@@ -2,7 +2,7 @@
 name: agent-desk
 description: >-
   Lightweight multi-agent session coordinator, cross-model delegation runner,
-  write-fenced file lease board, and JetBrains Darcula-Darker monitor dashboard
+  write-fenced file lease board, and dark-theme monitor dashboard
   for Claude Code, Antigravity, and other coding CLIs. Use whenever asked to
   delegate research, critique an algorithm/solution, hunt holes across models,
   run a cross-vendor code review, coordinate parallel sessions without token
@@ -182,7 +182,7 @@ $DESK gate --as ag-lead --task T-002 \
 *(Unanswered gates fail closed after timeout; only the human UI or `desk gate-resolve --human` can resolve them.)*
 
 ### 5. Monitor Dashboard, Transcript User Prompt & Session Inspection
-Print or open the JetBrains Darcula-Darker live monitor (`Comm Overhead %`, `Signal Ratio`, `Needs-User` gate bar, conflict radar, `USER INPUT` graph node with `PROMPT` + `RESPONSE` arrows, and docked Transcript Window with live user prompt box):
+Print or open the live monitor dashboard (`Comm Overhead %`, `Signal Ratio`, `Needs-User` gate bar, conflict radar, `USER INPUT` graph node with `PROMPT` + `RESPONSE` arrows, and docked Transcript Window with live user prompt box):
 ```bash
 $DESK status
 $DESK ui

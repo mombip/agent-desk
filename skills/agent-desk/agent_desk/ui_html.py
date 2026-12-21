@@ -1,4 +1,4 @@
-"""JetBrains Darcula-Darker Monitor UI: Initiator/Subagent Trees, Model+Effort Pickers, Flowchart & Sequence Diagram."""
+"""Dark Monitor UI: Initiator/Subagent Trees, Model+Effort Pickers, Flowchart & Sequence Diagram."""
 
 from __future__ import annotations
 
@@ -117,7 +117,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     --init-bg: rgba(255, 255, 255, 0.05);
     --gold: #bac3d1;
     --gold-bg: rgba(255, 255, 255, 0.05);
-    --mono: "JetBrains Mono", "Fira Code", "Cascadia Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --mono: "Fira Code", "Cascadia Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     --sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   }
   * { box-sizing: border-box; }
@@ -579,7 +579,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     border-color: var(--agy); color: var(--fg-bright); background: #1b2029;
   }
 
-  /* Docked Resizable Bottom Inspector Panel (JetBrains Tool Window) */
+  /* Docked Resizable Bottom Inspector Panel */
   .bottom-dock {
     display: none; flex-direction: column; flex-shrink: 0;
     height: 280px; min-height: 130px; max-height: 74vh;

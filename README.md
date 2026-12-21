@@ -1,6 +1,6 @@
 # Agent Desk (`agent-desk`)
 
-Lightweight, zero-dependency multi-agent session coordinator, cross-model review dispatcher, write-fenced file lease board, and **JetBrains Darcula-Darker** monitor UI for **Claude Code**, **Antigravity**, and other coding CLIs.
+Lightweight, zero-dependency multi-agent session coordinator, cross-model review dispatcher, write-fenced file lease board, and dark monitor UI for **Claude Code**, **Antigravity**, and other coding CLIs.
 
 ## Key Capabilities
 
@@ -20,7 +20,7 @@ Lightweight, zero-dependency multi-agent session coordinator, cross-model review
 - **Human-Only Decision Gate (`needs_user`) & Agent Notifications (`desk notify`)**:
   - Any agent can report work completion (`desk notify --done`) or required user input (`desk notify --input [--options ...]`) via CLI or MCP (`notify_done` / `notify_input`), logging to the board and firing desktop (`notify-send` / `osascript`) and optional webhook (`AGENT_DESK_WEBHOOK_URL`) alerts.
   - Fail-closed timeout + `0600 ~/.agent-desk/ui.secret` verification so agents cannot self-approve human gates.
-- **Obsidian / JetBrains Darcula-Darker style inspired Monitor UI (`Workbench`, `Flowchart`, `Sequence`, `Split`)**:
+- **Dark Monitor UI (`Workbench`, `Flowchart`, `Sequence`, `Split`)**:
   - Persistent multi-level `Agent Relations` initiator tree with folding, resizable panes, and docked bottom inspector (`Final Response & Transcript`, `Commands & Tools`, `Background & Stream Log`, `Resources & Files`, `Communications`, `Pointer / Artifact`).
   - **Direct User Prompt Input in Transcript Window**: Send messages directly from the user to any agent (`Auto`, `Run CLI Turn (--resume)`, or `Live Inbox (Hook)`, human-verified via `ui.secret` / `desk prompt --human`), with live response streaming into the transcript.
   - **Interactive Flowchart**: Unlimited 2D canvas panning & cursor-centered `Ctrl+Scroll` zoom, free node/group dragging & corner resizing, detachable initiator lanes, dedicated **`⌨ USER INPUT`** node with separate directed **`PROMPT`** (message) & **`RESPONSE`** edges, `Aggregate lines` bundling with full communication drill-down, and top **Timeline** axis with event marks and live-following `From` / `To` sliders.
